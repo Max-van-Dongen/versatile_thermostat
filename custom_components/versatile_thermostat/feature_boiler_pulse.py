@@ -11,6 +11,11 @@ from .boiler_pulse import PulseScheduler, PulseZone
 ROOM_TEMPERATURE_TIMEOUT_SEC = 24 * 60 * 60
 
 
+def _confirmed_full_open(zone, position):
+    """Require both the room's current command and its fresh valve readback."""
+    return getattr(zone, "valve_open_percent", None) == 100 and position == 1.0
+
+
 class PulseRuntime:
     """Coordinate eligible zones through their ordinary SmartPI valve controls."""
 
@@ -117,7 +122,7 @@ class PulseRuntime:
                     self.native_zones[key] = "valve_feedback_unavailable"
                     continue
             feedback[key] = position
-            confirmed = zone.valve_open_percent == 100 and position == 1.0
+            confirmed = _confirmed_full_open(zone, position)
             window = getattr(zone, "window_manager", None)
             slope = finite(window.slope_for_measurement(observed)) if window is not None and age <= 300 else None
             inputs.append(PulseZone(key=key, current=room, target=target, demand=demand, open_confirmed=confirmed,
@@ -242,7 +247,7 @@ class PulseRuntime:
         return raw_demand and (self.decision.call_for_heat or self._native_load_active(zones))
 
     def _native_load_active(self, zones, *, all_rooms=False):
-        """A released room may use the boiler through its ordinary controller."""
+        """Released rooms must also confirm a full opening to call for heat."""
         for zone in zones:
             key = zone.entity_id
             if ((not all_rooms and key not in self.native_zones) or key in self.openings or key in self._pending
@@ -250,18 +255,8 @@ class PulseRuntime:
                 continue
             if getattr(zone, "is_device_active", False) is not True:
                 continue
-            command = getattr(zone, "valve_open_percent", None)
-            # Native relays and ordinary climates use their normal activity
-            # signal. Native valve zones also need positive device readback.
-            if command is None:
+            if _confirmed_full_open(zone, getattr(zone, "boiler_pulse_valve_feedback", None)):
                 return True
-            if command > 0:
-                reported = getattr(zone, "boiler_pulse_has_reported_load", None)
-                if reported is None:
-                    position = finite(getattr(zone, "boiler_pulse_valve_feedback", None))
-                    reported = position is not None and position > 0
-                if reported is True:
-                    return True
         return False
 
     def permits_heat(self):
@@ -272,8 +267,8 @@ class PulseRuntime:
             return self._native_load_active(zones)
         return any(
             zone.entity_id in self.decision.valves
-            and str(zone.hvac_mode) == "heat" and zone.valve_open_percent == 100
-            and zone.boiler_pulse_valve_feedback == 1.0
+            and str(zone.hvac_mode) == "heat"
+            and _confirmed_full_open(zone, getattr(zone, "boiler_pulse_valve_feedback", None))
             for zone in zones
         )
 

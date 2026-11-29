@@ -232,7 +232,7 @@ async def test_native_demand_coexists_with_confirmed_binary_radiator(hass, refer
         )
 
     binary = room("climate.binary", binary_request, 19.8, 0)
-    native = room("climate.native", native_request, 19.9, 10)
+    native = room("climate.native", native_request, 19.9, 100)
     hass.data["climate"] = SimpleNamespace(entities=[binary, native])
     native_target = 65 if reference else 35
     with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock):
@@ -255,3 +255,51 @@ async def test_native_demand_coexists_with_confirmed_binary_radiator(hass, refer
         assert not flow.plan_pulse(True, True)
         assert not flow.pulse_permits_heat()
         await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("supply", ["65", "unavailable"])
+@pytest.mark.parametrize(("command", "feedback"), [
+    (1, 0.01), (3, 0.03), (100, 0.99), (3, 1.0), (100, None), (None, None),
+])
+async def test_native_valve_requires_full_command_and_readback(hass, supply, command, feedback):
+    flow = BoilerFlowManager(hass, {
+        FLOW_ENABLED: True, FLOW_ENTITY: "number.setpoint", PULSE_ENABLED: True, FLOW_SENSOR: "sensor.supply",
+    })
+    hass.states.async_set("number.setpoint", 0, {"unit_of_measurement": "°C", "min": 0, "max": 85, "step": 1})
+    hass.states.async_set("sensor.supply", supply, {"unit_of_measurement": "°C"})
+    native = SimpleNamespace(
+        entity_id="climate.living_room", is_ready=True, is_used_by_central_boiler=True, is_device_active=True,
+        hvac_mode="heat", target_temperature=17, current_temperature=17.5,
+        prop_algorithm=SimpleNamespace(boiler_flow_protocol=1, boiler_pulse_protocol=1,
+                                       boiler_heat_request=lambda _: {"demand": 0, "reference_required": True}),
+        last_temperature_measure=datetime.now(timezone.utc), valve_open_percent=100,
+        boiler_pulse_valve_feedback=1.0, boiler_pulse_has_reported_load=True,
+    )
+    hass.data["climate"] = SimpleNamespace(entities=[native])
+    if command is None:
+        closed = SimpleNamespace(
+            entity_id="climate.bedroom", is_ready=True, is_used_by_central_boiler=True, is_device_active=False,
+            hvac_mode="heat", target_temperature=19, current_temperature=19.5,
+            prop_algorithm=SimpleNamespace(boiler_pulse_protocol=1,
+                                           boiler_heat_request=lambda _: {"demand": 0, "pulse_eligible": True}),
+            last_temperature_measure=datetime.now(timezone.utc), valve_open_percent=0,
+            boiler_pulse_valve_feedback=0, async_control_heating=AsyncMock(),
+        )
+        hass.data["climate"].entities.append(closed)
+    assert not flow.plan_pulse(False, False)
+    assert flow.plan_pulse(True, False)
+    assert flow.pulse_permits_heat()
+
+    # A queued activation must recheck both values before writing the boiler number.
+    if command is None:
+        del native.valve_open_percent
+    else:
+        native.valve_open_percent = command
+    native.boiler_pulse_valve_feedback = feedback
+    assert not flow.pulse_permits_heat()
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock) as write:
+        await flow.refresh(True, force=True)
+        write.assert_not_awaited()
+        assert not flow.can_heat
+    assert not flow.plan_pulse(True, True)
+    await hass.async_block_till_done()

@@ -113,6 +113,14 @@ controller checks the reported opening before starting the boiler. A device that
 a requested position immediately provides weaker evidence of mechanical travel than
 a device reporting actual valve position. Verify this timing on your TRVs when commissioning.
 
+From VTherm 10.6.6.post14, full-open pulse mode requires at least one calling
+room with a 100% valve command and fresh reports confirming full opening. This
+also applies during SmartPI calibration and when rooms return to ordinary control.
+A partially open room can receive heat alongside a qualifying radiator. When the
+last qualifying radiator loses confirmation, VTherm cancels a pending start or
+requests OFF on reevaluation. A switch or thermostat without valve feedback cannot
+authorize heat on its own in this mode.
+
 Every coordinated pulse uses **Maximum flow**, including a pulse for a single
 room just below its lower limit. A cooling room still within its band can join
 another room's run early if it has room to absorb heat below its upper limit.
