@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Boiler pulse card scroll regression</title>
+<style>
+  #view { height: 320px; max-width: 540px; overflow: auto; }
+  .spacer { height: 240px; }
+</style>
+<h1>Boiler pulse card scroll regression</h1>
+<p id="result">Running</p>
+<div id="view">
+  <div class="spacer"></div>
+  <vtherm-boiler-pulse-card></vtherm-boiler-pulse-card>
+  <div class="spacer"></div>
+</div>
+<script src="../../custom_components/versatile_thermostat/www/boiler-pulse-card.js"></script>
+<script>
+  function check(value, message) {
+    if (!value) throw new Error(message);
+  }
+
+  function testScroll() {
+    const boiler = "binary_sensor.boiler", room = "climate.bedroom";
+    const supply = "sensor.water", diagnostics = "sensor.bedroom_smartpi";
+    const states = {
+      [boiler]: { state: "off", attributes: { central_boiler_manager: {
+        is_on: false, dynamic_flow: { temperature_sensor: supply, pulse: { requested_valves: [] } },
+      } } },
+      [room]: { state: "heat", attributes: { current_temperature: 19, temperature: 19 } },
+      [diagnostics]: { state: "on", attributes: { live: { model: { confidence: "ok" } } } },
+    };
+    const view = document.getElementById("view");
+    const card = view.querySelector("vtherm-boiler-pulse-card");
+    card.setConfig({ entity: boiler, rooms: [{ entity: room, diagnostics }] });
+    function updateWater(temperature) {
+      card.hass = { states: { ...states,
+        [supply]: { state: String(temperature), attributes: { unit_of_measurement: "°C" } },
+      } };
+    }
+    updateWater(50);
+
+    const root = card.shadowRoot;
+    const roomPanel = root.querySelector('details[data-key="climate.bedroom"]');
+    const modelPanel = roomPanel.querySelector("details.model");
+    const systemPanel = root.querySelector("details.system");
+    roomPanel.open = modelPanel.open = systemPanel.open = true;
+    const summary = systemPanel.querySelector("summary");
+    summary.focus();
+    view.scrollTop = view.scrollHeight - view.clientHeight - 20;
+    const initialOffset = view.scrollTop;
+    check(initialOffset > view.clientHeight, "Fixture must scroll by at least one viewport");
+
+    for (const temperature of [51, 52, 53]) {
+      updateWater(temperature);
+      const reading = root.querySelector(".readings .reading:last-child .big");
+      check(reading.textContent === temperature + "°C", "Supply reading did not update");
+      check(Math.abs(view.scrollTop - initialOffset) < 1, "Dashboard scroll offset changed");
+      check(root.activeElement === summary, "Focused summary was replaced or lost focus");
+      check(root.contains(modelPanel) && modelPanel.open && roomPanel.open && systemPanel.open,
+        "Expanded room, model or boiler details were lost");
+    }
+  }
+
+  const result = document.getElementById("result");
+  try {
+    testScroll();
+    result.textContent = "PASS";
+  } catch (error) {
+    result.textContent = "FAIL: " + error.message;
+    console.error(error);
+  }
+</script>
+</html>

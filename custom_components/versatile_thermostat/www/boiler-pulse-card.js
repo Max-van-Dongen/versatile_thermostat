@@ -59,6 +59,43 @@ function group(tag, cls, ...children) {
   return element;
 }
 
+// Optional blocks such as the comfort band can appear before a focused button.
+// Match those containers by role as well as keeping each room and action keyed.
+function renderKey(element) {
+  return element.dataset?.key ?? (element.localName === "div" ? element.classList[0] : undefined);
+}
+
+// Keep the browser's scroll anchors, keyboard focus and disclosure state on live updates.
+function updateChildren(parent, template) {
+  const remaining = [...parent.childNodes];
+  const children = Array.from(template.childNodes, next => {
+    const key = renderKey(next);
+    const index = remaining.findIndex(el => el.nodeName === next.nodeName && renderKey(el) === key);
+    if (index < 0) return next;
+    const [current] = remaining.splice(index, 1);
+    if (current.isEqualNode(next)) return current;
+    if (current.nodeType === Node.TEXT_NODE) {
+      current.data = next.data;
+    } else {
+      for (const name of current.getAttributeNames()) {
+        if (name === "open" && current.localName === "details") continue;
+        if (!next.hasAttribute(name)) current.removeAttribute(name);
+      }
+      for (const { name, value } of next.attributes) {
+        if (current.getAttribute(name) !== value) current.setAttribute(name, value);
+      }
+      updateChildren(current, next);
+    }
+    return current;
+  });
+  for (const obsolete of remaining) obsolete.remove();
+  let cursor = parent.firstChild;
+  for (const child of children) {
+    if (child === cursor) cursor = cursor.nextSibling;
+    else parent.insertBefore(child, cursor);
+  }
+}
+
 function icon(name) {
   const element = node("ha-icon");
   element.setAttribute("icon", "mdi:" + name);
@@ -76,7 +113,6 @@ function section(key, summary, ...body) {
   const details = node("details");
   const header = node("summary");
   details.dataset.key = key;
-  header.dataset.focus = key;
   header.append(summary, node("span", "chevron"));
   details.append(header, group("div", "detail-body", ...body));
   return details;
@@ -252,18 +288,16 @@ class BoilerPulseCard extends HTMLElement {
     const pulse = flow.pulse || {};
     this.inventory = hass.entities;
     const ids = new Set([this.boilerId, flow.setpoint_entity, flow.temperature_sensor].filter(Boolean));
-    const previouslyOpen = new Set(Array.from(this.panel.querySelectorAll("details[open]"), d => d.dataset.key));
-    const focus = this.shadowRoot.activeElement?.dataset.focus;
-    this.panel.replaceChildren();
+    const content = document.createDocumentFragment();
     const title = this.config.title || "Boiler pulse diagnostics";
     const header = group("div", "head", group("span", "glyph", icon("radiator")), node("h2", "", title));
-    this.panel.append(header);
+    content.append(header);
     if (!manager) {
       let message = "Waiting for central boiler diagnostics.";
       if (!this.boilerId) message = boilers.length > 1 ? "Choose your boiler using the card’s entity setting."
         : "No central boiler found. Set entity to your VTherm central boiler binary sensor.";
       else if (!validState(boiler)) message = this.boilerId + " is unavailable.";
-      this.panel.append(node("p", "msg", message));
+      content.append(node("p", "msg", message));
       this.rooms = [];
     } else {
       const call = manager.is_on === true, pending = manager.activation_scheduled === true;
@@ -273,7 +307,7 @@ class BoilerPulseCard extends HTMLElement {
       const waterState = states[flow.temperature_sensor];
       const supplyInvalid = flow.reason === "flow_sensor_unavailable" || pulse.reason === "water_unavailable" ||
         waterState?.attributes.assumed_state || waterState?.attributes.restored;
-      this.panel.append(group("div", "readings", metric("Boiler setpoint", celsius(numberState), "target", "hot"),
+      content.append(group("div", "readings", metric("Boiler setpoint", celsius(numberState), "target", "hot"),
         metric("Measured supply", supplyInvalid ? null : celsius(waterState), "thermometer-water", "cool")));
       const phase = pulse.reason === "waiting_for_parked_valve_to_close" ? "Waiting for valve closure" :
         pulse.phase ? readable(pulse.phase) : flow.enabled === false ? "Disabled" : "Ordinary control";
@@ -282,28 +316,24 @@ class BoilerPulseCard extends HTMLElement {
       for (const [label, value] of [["Phase", phase], ["Burner", flame]]) {
         summary.append(group("span", "", document.createTextNode(label + " "), node("b", "", value)));
       }
-      this.panel.append(summary);
+      content.append(summary);
       this.rooms = this.getRooms(states, pulse);
       const sectionHeader = group("div", "section-head", node("h3", "", "Radiators"));
       if (Array.isArray(pulse.requested_valves)) sectionHeader.append(node("span", "", pulse.requested_valves.length + " requested"));
-      this.panel.append(sectionHeader);
-      if (!this.rooms.length) this.panel.append(node("p", "msg", "No room diagnostics yet. You can list climate entities under rooms."));
+      content.append(sectionHeader);
+      if (!this.rooms.length) content.append(node("p", "msg", "No room diagnostics yet. You can list climate entities under rooms."));
       for (const room of this.rooms) {
         ids.add(room.entity);
         const climate = states[room.entity];
         const a = climate?.attributes || {};
         const diagId = room.diagnostics || a.specific_states?.regulation_diagnostics || a.regulation_diagnostics;
         if (diagId) ids.add(diagId);
-        this.panel.append(this.renderRoom(room, climate, diagId, states[diagId], pulse));
+        content.append(this.renderRoom(room, climate, diagId, states[diagId], pulse));
       }
-      this.panel.append(this.systemDetails(manager, flow, pulse));
+      content.append(this.systemDetails(manager, flow, pulse));
     }
+    updateChildren(this.panel, content);
     this.tracked = [...ids].map(id => [id, states[id]]);
-    for (const element of this.panel.querySelectorAll("details")) element.open = previouslyOpen.has(element.dataset.key);
-    if (focus) {
-      const control = Array.from(this.panel.querySelectorAll("[data-focus]")).find(el => el.dataset.focus === focus);
-      control?.focus({ preventScroll: true });
-    }
   }
 
   getRooms(states, pulse) {
@@ -320,16 +350,15 @@ class BoilerPulseCard extends HTMLElement {
     for (const id of Object.keys(states)) {
       if (id.startsWith("climate.") && states[id].attributes.configuration?.is_used_by_central_boiler === true) known.add(id);
     }
-    const active = new Set(array(pulse.requested_valves));
-    return [...known].sort((a, b) => Number(active.has(b)) - Number(active.has(a)) ||
-      (states[a]?.attributes.friendly_name || a).localeCompare(states[b]?.attributes.friendly_name || b)
+    return [...known].sort((a, b) =>
+      (states[a]?.attributes.friendly_name || a).localeCompare(states[b]?.attributes.friendly_name || b) || a.localeCompare(b)
     ).map(entity => ({ entity }));
   }
 
   moreInfo(label, id) {
     const button = node("button", "", label);
     button.type = "button";
-    button.dataset.focus = "info:" + id;
+    button.dataset.key = "info:" + id;
     button.addEventListener("click", () => this.dispatchEvent(new CustomEvent("hass-more-info", {
       bubbles: true, composed: true, detail: { entityId: id },
     })));
