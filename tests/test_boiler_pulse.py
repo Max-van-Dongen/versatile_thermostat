@@ -211,7 +211,10 @@ def test_confirmed_ch_cycle_at_maximum_requests_five_minute_rest(restart, reason
     tick(s, 60, cold, on=True, burner=False, water=74)
     stop = tick(s, 70, cold, on=True, burner=restart, water=74)
     assert stop.reason == reason and stop.flow_temperature == 0
-    assert tick(s, 300, cold).reason == "burner_rest"
+    assert stop.parked_valve == "bed" and not stop.valves
+    resting = tick(s, 300, cold)
+    assert resting.reason == "burner_rest" and resting.parked_valve == "bed"
+    assert not resting.call_for_heat
     assert tick(s, 370, cold).flow_temperature == 75
 
 
@@ -477,3 +480,110 @@ def test_bedroom_demand_must_remain_cold_through_another_rooms_burner_rest():
     assert not plan(360, 18.7).valves
     assert plan(370, 18.7).valves == {"living"}
     assert plan(480, 18.7).valves == {"living", "bed"}
+
+
+def test_last_heated_valve_can_stay_open_overnight_and_resume_its_own_heat_call():
+    scheduler = PulseScheduler(50, 75, overshoot=0.5, undershoot=0.5)
+    bedroom = zone(19.2, demand=0, opened=True)
+    assert tick(scheduler, 0, bedroom).call_for_heat
+    assert tick(scheduler, 30, bedroom, water=75, on=True).call_for_heat
+
+    satisfied = zone(20.6, demand=0, opened=True)
+    cutoff = tick(scheduler, 60, satisfied, water=75, on=True)
+    assert cutoff.parked_valve == "bed"
+    assert not cutoff.valves and not cutoff.call_for_heat and cutoff.flow_temperature == 0
+    heat_at_cutoff = scheduler.heat_balance_minutes["bed"]
+
+    # Even a hot supply reading and hours of fully open feedback cannot
+    # turn the parked bedroom into demand or credit it with delivered heat.
+    for now in range(300, 8 * 3600 + 1, 240):
+        idle = tick(scheduler, now, satisfied, water=75)
+        assert idle.parked_valve == "bed"
+        assert not idle.valves and not idle.call_for_heat and idle.flow_temperature == 0
+        assert scheduler.heat_balance_minutes["bed"] == heat_at_cutoff
+
+    recalled = tick(scheduler, 8 * 3600 + 60, bedroom)
+    assert recalled.parked_valve is None
+    assert recalled.valves == {"bed"} and recalled.call_for_heat and recalled.flow_temperature == 75
+
+
+def test_two_heating_rooms_close_the_first_to_finish_and_park_the_last():
+    scheduler = PulseScheduler(50, 75, overshoot=0.5, undershoot=0.5)
+    bedroom = zone(19.1, opened=True)
+    kitchen = zone(19.2, "kitchen", opened=True)
+    assert tick(scheduler, 0, bedroom, kitchen).valves == {"bed", "kitchen"}
+    tick(scheduler, 30, bedroom, kitchen, on=True)
+
+    finished_bedroom = zone(20.6, opened=True)
+    continuing = tick(scheduler, 60, finished_bedroom, kitchen, on=True)
+    assert continuing.valves == {"kitchen"} and continuing.call_for_heat
+    assert continuing.parked_valve is None
+
+    last = tick(scheduler, 90, zone(20.6), zone(20.6, "kitchen", opened=True), on=True)
+    assert not last.valves and not last.call_for_heat
+    assert last.parked_valve == "kitchen"
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["pulse-room", "native-room"])
+def test_another_heat_call_releases_idle_valve_even_while_it_reports_fully_open(shared):
+    scheduler = PulseScheduler(50, 75, overshoot=0.5, undershoot=0.5)
+    cold = zone(19.2, opened=True)
+    warm = zone(20.6, opened=True)
+    tick(scheduler, 0, cold)
+    tick(scheduler, 30, cold, on=True)
+    assert tick(scheduler, 60, warm, on=True).parked_valve == "bed"
+
+    rooms = [warm] if shared else [warm, zone(18, "kitchen")]
+    transfer = scheduler.update(90, rooms, shared_heat_call=shared)
+    assert transfer.parked_valve is None
+    assert transfer.valves == (set() if shared else {"kitchen"})
+    assert not transfer.call_for_heat and transfer.flow_temperature == 0
+    if not shared:
+        confirmed = tick(scheduler, 120, zone(20.6), zone(18, "kitchen", opened=True))
+        assert confirmed.valves == {"kitchen"} and confirmed.flow_temperature == 75
+
+
+def test_a_satisfied_room_at_startup_or_after_removal_is_never_parked_from_feedback_alone():
+    scheduler = PulseScheduler(50, 75, overshoot=0.5, undershoot=0.5)
+    warm = zone(20.6, opened=True)
+    assert tick(scheduler, 0, warm).parked_valve is None
+    cold = zone(19.2, opened=True)
+    tick(scheduler, 60, cold)
+    tick(scheduler, 90, cold, on=True)
+    assert tick(scheduler, 120, warm, on=True).parked_valve == "bed"
+    assert tick(scheduler, 150).parked_valve is None
+    assert tick(scheduler, 180, warm).parked_valve is None
+
+
+def test_idle_valve_that_reports_closed_is_not_reopened_to_keep_it_parked():
+    scheduler = PulseScheduler(50, 75)
+    cold = zone(18, opened=True)
+    tick(scheduler, 0, cold)
+    tick(scheduler, 30, cold, on=True)
+    assert tick(scheduler, 60, zone(21, opened=True), on=True).parked_valve == "bed"
+    closed = tick(scheduler, 90, zone(21))
+    assert closed.parked_valve is None and not closed.valves and not closed.call_for_heat
+
+
+def test_simultaneous_cutoffs_leave_only_one_previously_heated_radiator_open():
+    scheduler = PulseScheduler(50, 75, overshoot=0.5, undershoot=0.5)
+    cold = [zone(19.2, key, opened=True) for key in ("bed", "kitchen")]
+    tick(scheduler, 0, *cold)
+    tick(scheduler, 30, *cold, on=True)
+    warm = [zone(20.6, key, opened=True) for key in ("bed", "kitchen")]
+    together = tick(scheduler, 60, *warm, on=True)
+    assert together.parked_valve in {"bed", "kitchen"}
+    assert not together.valves and not together.call_for_heat and together.flow_temperature == 0
+    assert tick(scheduler, 90, *warm).parked_valve == together.parked_valve
+    assert tick(scheduler, 400, *warm).parked_valve is None
+
+
+@pytest.mark.parametrize(("opened", "on"), [(True, False), (False, True)])
+def test_cutoff_cannot_park_an_unheated_or_unconfirmed_room(opened, on):
+    scheduler = PulseScheduler(50, 75, overshoot=0.5, undershoot=0.5)
+    cold = zone(19.2, opened=True)
+    tick(scheduler, 0, cold)
+    tick(scheduler, 30, cold, on=on)
+    cutoff = tick(scheduler, 60, zone(20.6, opened=opened), on=on)
+    assert cutoff.parked_valve is None
+    assert not cutoff.valves and not cutoff.call_for_heat

@@ -31,6 +31,7 @@ class PulseZone:
     recovery: bool = False
     observed_at: float | None = None
     slope_per_hour: float | None = None
+    parkable: bool = False  # the retained command and last known endpoints still agree
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ class PulseDecision:
     flow_temperature: float
     reason: str
     recovery_zones: frozenset[str] = frozenset()
+    parked_valve: str | None = None  # held open with no heat request
 
 
 @dataclass
@@ -108,7 +110,8 @@ class PulseScheduler:
         self.opening_timeouts = set()
         self._previous = {}
         self._last = None
-        self._calling = False
+        self._confirmed = set()
+        self._parked_valve = None
         self._shared_heat_call = False
         self._saw_flame = False
         self._flame_off_at = None
@@ -321,6 +324,9 @@ class PulseScheduler:
         if not self._members and not (self._shared_heat_call and shared_heat_call):
             self._finished.clear()
         self._shared_heat_call = shared_heat_call
+        # Only retain a valve already confirmed open on a heating run. If
+        # several rooms finish together, keep one and close the others.
+        finished_open = set()
         for key in self._members.copy():
             if key not in zones:
                 self._finished.add(key)
@@ -330,9 +336,11 @@ class PulseScheduler:
             room = self._rooms[key]
             if zone.open_confirmed:
                 self._opening_since[key] = now
-                if self._calling and boiler_on and room.pulse_low is not None:
+                if key in self._confirmed and boiler_on and room.pulse_low is not None:
                     self._heated.add(key)
             if self._should_close(zone):
+                if zone.open_confirmed and (key in self._heated or (boiler_on and key in self._confirmed)):
+                    finished_open.add(key)
                 self._finished.add(key)
                 self._release(key, now, zone, at_cutoff=True)
             elif now - self._opening_since[key] >= OPEN_TIMEOUT:
@@ -342,13 +350,14 @@ class PulseScheduler:
 
         confirmed = {key for key in self._members if zones[key].open_confirmed}
         stop = None
-        if confirmed and self._calling and boiler_on:
+        if confirmed and self._confirmed and boiler_on:
             stop = self._burner_stop(now, water, burner)
         else:
             self._saw_flame = False
             self._flame_off_at = None
         if stop:
             self._rest_until = now + RETRY_DELAY
+            finished_open.update(confirmed & self._heated)
             for key in self._members.copy():
                 self._release(key, now, zones[key])
 
@@ -386,9 +395,16 @@ class PulseScheduler:
                     self._rooms[key].pulse_low = zones[key].current
                     self._rooms[key].pulse_low_stamp = zones[key].observed_at
         self._recovery.update(key for key in self._members if zones[key].recovery)
+        parked = zones.get(self._parked_valve)
+        if self._members or shared_heat_call:
+            self._parked_valve = None
+        elif finished_open:
+            self._parked_valve = min(finished_open)
+        elif parked is None or not (parked.open_confirmed or parked.parkable):
+            self._parked_valve = None
         confirmed = {key for key in self._members if zones[key].open_confirmed}
-        self._calling = bool(confirmed)
-        if self._calling:
+        self._confirmed = confirmed
+        if confirmed:
             phase = "recovery" if self._recovery & confirmed else "heating"
             reason = "confirmed_open"
         elif self._members:
@@ -414,8 +430,9 @@ class PulseScheduler:
                 headroom = max(1, self.maximum - zone.current)
                 emitted = min(1.0, (max(0, water - zone.current) / headroom) ** self.exponent)
             self._previous[key] = (zone.demand, emitted)
-        return PulseDecision(phase, frozenset(self._members), self._calling,
-                             self.maximum if self._calling else 0.0, reason, frozenset(self._recovery))
+        return PulseDecision(phase, frozenset(self._members), bool(confirmed),
+                             self.maximum if confirmed else 0.0, reason, frozenset(self._recovery),
+                             self._parked_valve)
 
     def _settings(self):
         return [self.minimum, self.maximum, self.overshoot, self.undershoot, self.exponent]

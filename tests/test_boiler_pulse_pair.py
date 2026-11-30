@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -57,6 +57,13 @@ class ReportedValveRoom:
         if positions is None:
             positions = (self.boiler_pulse_valve_feedback,)
         return bool(positions) and all(position == 0 for position in positions)
+
+    @property
+    def boiler_pulse_valves_report_full_open(self):
+        positions = self.reported_positions
+        if positions is None:
+            positions = (self.boiler_pulse_valve_feedback,)
+        return bool(positions) and all(position == 1 for position in positions)
 
     async def async_control_heating(self, force=False):
         context = self.manager.boiler_flow.context_for(self)
@@ -147,7 +154,8 @@ async def test_satisfied_stale_living_room_leaves_kitchen_free_to_coast_and_puls
         await hass.async_block_till_done()
         assert flow.pulse.diagnostics["phase"] == "coast"
         assert not manager.is_on
-        assert kitchen.valve_open_percent == 0
+        assert kitchen.valve_open_percent == 100
+        assert flow.pulse.diagnostics["parked_valve"] == kitchen.entity_id
         assert commands(calls)[-1] == 0
 
 
@@ -235,9 +243,13 @@ async def test_invalid_kitchen_measurement_is_unavailable_immediately(hass, kitc
     assert diagnostics["blocking_zone"] == kitchen.entity_id
 
 
-async def test_full_open_pulse_obeys_readback_delay_and_coasts(hass, pulse_system):
+@pytest.fixture
+async def parked_bedroom(hass, pulse_system, freezer):
+    """Run a real SmartPI heating call through cutoff and four hours of coasting."""
     manager, bedroom, kitchen, calls = pulse_system
     model = bedroom.prop_algorithm.est.save_state()
+    flow = manager.boiler_flow
+    bedroom.async_reconfirm_boiler_pulse_opening = AsyncMock()
     with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
         await manager.calculate_central_boiler_state(None)
         await hass.async_block_till_done()
@@ -269,11 +281,106 @@ async def test_full_open_pulse_obeys_readback_delay_and_coasts(hass, pulse_syste
         assert manager.is_on is False
         assert commands(calls)[-1] == 0
         await hass.async_block_till_done()
-        assert bedroom.valve_open_percent == 0
+        assert bedroom.valve_open_percent == 100
+        assert flow.pulse.diagnostics["parked_valve"] == bedroom.entity_id
+        assert flow.pulse.diagnostics["requested_valves"] == []
+        assert flow.pulse.diagnostics["requested_flow"] == 0
+        assert flow.context_for(bedroom)["pulse_parked"] is True
+        assert flow.context_for(bedroom)["boiler_active"] is False
         calls.clear()
-        await manager._keep_alive_boiler(None)
+
+        # Normal coordinator ticks continue overnight. The last-open TRV can
+        # continue to count as an active device with an old full-open report.
+        bedroom.reported_positions = (1.0, 1.0)
+        bedroom.reported_active = True
+        for tick in range(60):
+            freezer.tick(timedelta(minutes=4))
+            hass.states.async_set("sensor.water", 35, {"unit_of_measurement": UnitOfTemperature.CELSIUS})
+            bedroom.last_temperature_measure = dt_util.utcnow()
+            if tick >= 8:
+                bedroom.boiler_pulse_valve_feedback = None
+            await manager._keep_alive_boiler(None)
+            await hass.async_block_till_done()
+            assert bedroom.valve_open_percent == 100
+            assert flow.pulse.diagnostics["parked_valve"] == bedroom.entity_id
+            assert not manager.is_on
+        bedroom.async_reconfirm_boiler_pulse_opening.assert_not_awaited()
+        assert bedroom.prop_algorithm.est.save_state() == model
         assert set(commands(calls)) <= {0}
+        timer.assert_called_once()
+
+        yield manager, bedroom, kitchen, calls, timer
     assert bedroom.prop_algorithm.est.save_state() == model
+
+
+@pytest.mark.freeze_time("2026-11-29 22:00:00")
+async def test_parked_bedroom_reconfirms_stale_report_only_when_heat_is_due(hass, parked_bedroom):
+    manager, bedroom, _, calls, timer = parked_bedroom
+    bedroom.current_temperature = 18
+    bedroom.last_temperature_measure = dt_util.utcnow()
+    await manager.calculate_central_boiler_state(None)
+    await hass.async_block_till_done()
+    assert manager.boiler_flow.pulse.diagnostics["requested_valves"] == [bedroom.entity_id]
+    assert bedroom.valve_open_percent == 100
+    await manager._keep_alive_boiler(None)
+    await hass.async_block_till_done()
+    bedroom.async_reconfirm_boiler_pulse_opening.assert_awaited_once()
+    timer.assert_called_once()
+    assert set(commands(calls)) <= {0}
+    bedroom.boiler_pulse_valve_feedback = 1.0
+    await manager.calculate_central_boiler_state(None)
+    assert timer.call_count == 2
+    await timer.call_args.args[2](None)
+    assert manager.is_on and commands(calls)[-1] == 75
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.freeze_time("2026-11-29 22:00:00")
+async def test_new_caller_waits_for_all_parked_valve_endpoints_to_close(hass, parked_bedroom, monkeypatch, native):
+    manager, bedroom, kitchen, calls, timer = parked_bedroom
+    kitchen.current_temperature = 18
+    kitchen.last_temperature_measure = dt_util.utcnow()
+    if native:
+        monkeypatch.setattr(kitchen.prop_algorithm, "boiler_heat_request", lambda _: {"demand": 1, "reference_required": True})
+        kitchen.valve_open_percent = 100
+        kitchen.boiler_pulse_valve_feedback = 1.0
+    await manager.calculate_central_boiler_state(None)
+    await hass.async_block_till_done()
+    # The native room takes back its thermostat's ordinary valve command.
+    # Its reported demand is still full after the handover completes.
+    if native:
+        kitchen.prop_algorithm._set_linear_output(1.0)
+        await kitchen.async_control_heating()
+        await manager.calculate_central_boiler_state(None)
+        await hass.async_block_till_done()
+    assert kitchen.valve_open_percent == 100
+    assert bedroom.valve_open_percent == 0
+    assert manager.boiler_flow.pulse.diagnostics["closing_parked_valve"] == bedroom.entity_id
+    kitchen.boiler_pulse_valve_feedback = 1.0
+    bedroom.reported_positions = (0, 0.4)
+    bedroom.boiler_pulse_valve_feedback = 0.0
+    await manager._keep_alive_boiler(None)
+    timer.assert_called_once()
+    assert set(commands(calls)) <= {0}
+    bedroom.reported_positions = (0, 0)
+    await manager.calculate_central_boiler_state(None)
+    assert timer.call_count == 2
+    await timer.call_args.args[2](None)
+    assert manager.is_on and commands(calls)[-1] == 75
+
+
+@pytest.mark.freeze_time("2026-11-29 22:00:00")
+async def test_parked_valve_releases_on_sensor_fallback_without_firing(hass, parked_bedroom):
+    manager, bedroom, _, calls, timer = parked_bedroom
+    hass.states.async_set("sensor.water", "unavailable", {"unit_of_measurement": UnitOfTemperature.CELSIUS})
+    await manager._keep_alive_boiler(None)
+    await hass.async_block_till_done()
+    await manager._keep_alive_boiler(None)
+    assert manager.boiler_flow.pulse.diagnostics["parked_valve"] is None
+    assert bedroom.valve_open_percent < 100
+    timer.assert_called_once()
+    assert not manager.is_on
+    assert set(commands(calls)) <= {0}
 
 
 @pytest.mark.parametrize("guard_kick", [False, True])
@@ -326,7 +433,7 @@ async def test_large_kitchen_setpoint_change_opens_only_the_cold_room(hass, kitc
         kitchen.target_temperature = 20.5
         await manager.calculate_central_boiler_state(None)
         await hass.async_block_till_done()
-        assert kitchen.valve_open_percent == 0
+        assert kitchen.valve_open_percent == 100
         assert not manager.is_on
         assert commands(calls)[-1] == 0
 
@@ -363,12 +470,13 @@ async def test_each_room_stops_independently_and_restarts_at_floor_with_zero_dem
         kitchen.last_temperature_measure = dt_util.utcnow()
         await manager.calculate_central_boiler_state(None)
         await hass.async_block_till_done()
-        assert bedroom.valve_open_percent == kitchen.valve_open_percent == 0
+        assert bedroom.valve_open_percent == 0
+        assert kitchen.valve_open_percent == 100
         assert not manager.is_on
         assert commands(calls)[-1] == 0
 
-        manager._nb_active_device_number_entity.native_value = 0
-        bedroom.boiler_pulse_valve_feedback = kitchen.boiler_pulse_valve_feedback = 0.0
+        manager._nb_active_device_number_entity.native_value = 1
+        bedroom.boiler_pulse_valve_feedback = 0.0
         bedroom.prop_algorithm._set_linear_output(0.0)
         freezer.tick(timedelta(minutes=1))
         bedroom.current_temperature = 20.5
@@ -386,6 +494,7 @@ async def test_each_room_stops_independently_and_restarts_at_floor_with_zero_dem
         assert bedroom.valve_open_percent == 100
         assert kitchen.valve_open_percent == 0
         assert commands(calls)[-1] == 0
+        kitchen.boiler_pulse_valve_feedback = 0.0
         bedroom.boiler_pulse_valve_feedback = 1.0
         manager._nb_active_device_number_entity.native_value = 1
         await manager.calculate_central_boiler_state(None)
@@ -416,7 +525,7 @@ async def test_partial_capped_valve_cannot_start_or_sustain_a_boiler_call(hass, 
     await bedroom.async_control_heating()
     bedroom.boiler_pulse_valve_feedback = bedroom.valve_open_percent / 100
     manager._nb_active_device_number_entity.native_value = 1
-    kitchen.target_temperature = 30.0
+    kitchen.current_temperature = 20.3
     with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
         await manager.calculate_central_boiler_state(None)
         await hass.async_block_till_done()
@@ -433,10 +542,11 @@ async def test_partial_capped_valve_cannot_start_or_sustain_a_boiler_call(hass, 
         await timer.call_args.args[2](None)
         assert manager.is_on
         assert commands(calls)[-1] == 75
-        kitchen.target_temperature = 20.5
+        kitchen.current_temperature = 20.75
         await manager.calculate_central_boiler_state(None)
         await hass.async_block_till_done()
-        assert kitchen.valve_open_percent == 0
+        assert kitchen.valve_open_percent == 100
+        assert manager.boiler_flow.pulse.diagnostics["parked_valve"] == kitchen.entity_id
         assert not manager.is_on
         assert commands(calls)[-1] == 0
         timer.assert_called_once()
@@ -543,7 +653,8 @@ async def test_cooling_room_joins_at_first_ignition(hass, pulse_system, freezer,
         remaining.current_temperature = 20.4
         await manager.calculate_central_boiler_state(None)
         await hass.async_block_till_done()
-        assert remaining.valve_open_percent == 0
+        assert remaining.valve_open_percent == 100
+        assert manager.boiler_flow.pulse.diagnostics["parked_valve"] == remaining.entity_id
         assert not manager.is_on
         assert commands(calls)[-1] == 0
         timer.assert_called_once()

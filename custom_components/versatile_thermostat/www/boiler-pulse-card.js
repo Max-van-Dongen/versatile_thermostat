@@ -7,7 +7,7 @@ const REASONS = {
   lower_limit_forecast: "Approaching the lower limit",
   joined_cooling: "Joined this run while cooling",
   cutoff_reached: "Reached its predicted cutoff",
-  valve_reopen_delay: "Waiting 3 minutes after closing the valve",
+  valve_reopen_delay: "Waiting 3 minutes after the heat call ended",
   waiting_for_stable_demand: "Waiting for 2 minutes at or below the lower limit",
   finished_this_run: "Finished heating in this run",
   waiting_for_shared_call: "Waiting for another room to call",
@@ -18,6 +18,7 @@ const REASONS = {
   burner_rest: "Resting after a burner stop",
   confirmed_open: "Full valve opening confirmed",
   waiting_for_valve: "Waiting for full valve opening",
+  waiting_for_parked_valve_to_close: "Waiting for the previous radiator to close",
   room_comfort: "Rooms are within their bands",
   room_measurement_stale: "Room temperature report is stale",
   room_measurement_unavailable: "Room temperature unavailable",
@@ -97,11 +98,13 @@ function meter(label, value, tone) {
 function roomStatus(id, pulse, climate) {
   if (!validState(climate)) return ["Unavailable", "dim"];
   if (pulse.blocking_zone === id) return ["Blocking", "warn"];
+  if (pulse.closing_parked_valve === id) return ["Closing", "warn"];
   if (has(pulse.excluded_zones, id)) return ["Excluded", "warn"];
   if (has(pulse.native_zones, id)) return ["Native control", "cool"];
   if (array(pulse.requested_valves).includes(id)) {
     return pulse.reported_opening?.[id] === 1 ? ["Full open", "hot"] : ["Opening", "hot"];
   }
+  if (pulse.parked_valve === id) return ["Holding open", "cool"];
   if (has(pulse.room_decisions, id) || (pulse.phase !== "normal" && has(pulse.reported_opening, id))) {
     return ["Coasting", "cool"];
   }
@@ -272,7 +275,8 @@ class BoilerPulseCard extends HTMLElement {
         waterState?.attributes.assumed_state || waterState?.attributes.restored;
       this.panel.append(group("div", "readings", metric("Boiler setpoint", celsius(numberState), "target", "hot"),
         metric("Measured supply", supplyInvalid ? null : celsius(waterState), "thermometer-water", "cool")));
-      const phase = pulse.phase ? readable(pulse.phase) : flow.enabled === false ? "Disabled" : "Ordinary control";
+      const phase = pulse.reason === "waiting_for_parked_valve_to_close" ? "Waiting for valve closure" :
+        pulse.phase ? readable(pulse.phase) : flow.enabled === false ? "Disabled" : "Ordinary control";
       const flame = pulse.burner === true ? "On" : pulse.burner === false ? "Off" : UNAVAILABLE;
       const summary = node("div", "status-line");
       for (const [label, value] of [["Phase", phase], ["Burner", flame]]) {
@@ -310,7 +314,7 @@ class BoilerPulseCard extends HTMLElement {
       ...Object.keys(asObject(pulse.room_decisions)), ...Object.keys(asObject(pulse.reported_opening)),
       ...Object.keys(asObject(pulse.native_zones)), ...Object.keys(asObject(pulse.excluded_zones)),
       ...Object.keys(asObject(pulse.heat_balance_minutes)), ...array(pulse.requested_valves),
-      ...array(pulse.recovery_zones), pulse.blocking_zone,
+      ...array(pulse.recovery_zones), pulse.blocking_zone, pulse.parked_valve, pulse.closing_parked_valve,
     ].filter(id => typeof id === "string" && id.startsWith("climate.")));
     // The central configuration is shared by all participating VTherm rooms.
     for (const id of Object.keys(states)) {
@@ -344,7 +348,8 @@ class BoilerPulseCard extends HTMLElement {
       node("span", "badge " + tone, label)));
     const storeUnit = a.temperature_unit || this._hass.config?.unit_system?.temperature || "°C";
     const temp = number(a.current_temperature), target = number(a.temperature);
-    const knownPulse = has(pulse.room_decisions, id) || (pulse.phase && pulse.phase !== "normal" && has(pulse.reported_opening, id));
+    const knownPulse = pulse.parked_valve === id || pulse.closing_parked_valve === id || has(pulse.room_decisions, id) ||
+      (pulse.phase && pulse.phase !== "normal" && has(pulse.reported_opening, id));
     const request = knownPulse ? (array(pulse.requested_valves).includes(id) ? 100 : 0) : number(smart.pulse_opening_percent);
     const reported = number(pulse.reported_opening?.[id]);
     const readback = reported === null ? null : 100 * reported;
@@ -352,7 +357,7 @@ class BoilerPulseCard extends HTMLElement {
     header.append(group("div", "room-line", group("span", "", node("b", "", localTemp(temp, storeUnit)),
       document.createTextNode(" / " + localTemp(target, storeUnit) + " target")),
       node("span", "", "Demand " + unit(rawDemand, "%")),
-      node("span", "", "Request " + unit(request ?? a.valve_open_percent, "%"))));
+      node("span", "", request === null ? "Valve command " + unit(a.valve_open_percent, "%") : "Pulse request " + unit(request, "%"))));
     const why = pulse.native_zones?.[id] || pulse.excluded_zones?.[id] ||
       (pulse.blocking_zone === id ? pulse.reason : null) || decision.reason;
     if (why) {

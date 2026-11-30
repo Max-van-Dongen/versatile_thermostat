@@ -392,6 +392,10 @@ class FeaturePowerManager(BaseFeatureManager):
             return None
 
         if self._vtherm.proportional_algorithm:
+            context = getattr(self._vtherm, "boiler_flow_context", None)
+            if context and context.get("pulse_parked") is True:
+                # A parked valve keeps its opening overnight with no heating power.
+                return 0.0
             algo_on_percent = self._vtherm.proportional_algorithm.on_percent
             if algo_on_percent is None:
                 return None

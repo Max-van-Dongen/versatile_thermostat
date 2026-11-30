@@ -10,7 +10,8 @@ This is a custom implementation, not an upstream VTherm release.
 With full-open pulses enabled, eligible rooms call for heat at the lower edge of
 their temperature bands. Each calling valve opens fully and VTherm requests the
 configured maximum flow temperature once a valve confirms it is open. As rooms
-approach their upper limits they close independently and coast on radiator heat.
+approach their upper limits they stop calling independently and coast on radiator heat.
+The last room can leave its valve open between calls.
 
 With pulses disabled, SmartPI calculates each room's heat demand and VTherm
 chooses a shared water temperature for proportional valve control.
@@ -124,9 +125,18 @@ authorize heat on its own in this mode.
 Every coordinated pulse uses **Maximum flow**, including a pulse for a single
 room just below its lower limit. A cooling room still within its band can join
 another room's run early if it has room to absorb heat below its upper limit.
-Each room decides when to close using the temperature
+Each room decides when to end its heat call using the temperature
 trend, the rise observed after previous shutoffs and the SmartPI demand at cutoff.
 After the final heat call ends the coordinator sends the configured OFF command.
+
+If the bedroom is the only room heating overnight, reaching its cutoff ends the
+boiler call and leaves the bedroom radiator open. The next bedroom call can use the
+same opening. If the last full-open report is more than 30 minutes old, VTherm
+reissues the 100% command and waits for fresh confirmation before starting the boiler.
+If the kitchen calls while the bedroom is satisfied, VTherm commands the bedroom
+valve closed and the kitchen valve open. It waits for the bedroom to report closed
+and the kitchen to report fully open before starting the boiler. When two rooms are
+already heating together, the first room to finish closes while the other continues.
 
 For example, with a 75 C maximum and a kitchen measuring 20 C, a new effective
 30 C room target calls for a fully open valve and 75 C water. During an active
@@ -151,20 +161,26 @@ return to ordinary coordinated flow.
 
 On the central boiler binary sensor, inspect `central_boiler_manager.dynamic_flow.pulse`.
 `phase` changes from `coast` to `opening` when a room joins. Compare
-`requested_valves` with `reported_opening` (0 to 1) to check valve travel.
-During `heating` or `recovery`, `requested_flow` is the configured maximum.
+`requested_valves` (rooms calling for pulse heat) with `reported_opening` (0 to 1)
+to check valve travel. `parked_valve` identifies the room held open between heat
+calls. In that room the card shows **Holding open** and a 0% pulse request while
+the thermostat valve command can remain at 100%. On a handoff, `closing_parked_valve`
+identifies the row marked **Closing**. The pulse water request stays at zero while
+the card shows **Waiting for valve closure**. Once the run is authorized,
+`requested_flow` is the configured maximum.
 `burner` reports the separate flame observation when available. The entries in
 `native_zones` explain why individual rooms are using their ordinary controller,
 for example during calibration or when a valve has an opening limit.
 After a heating pulse, the scheduler watches fresh room temperatures for up to
 one hour. A fall of at least 0.05 C from the peak, at least three minutes after
-closure, completes the observation. If the sensor stops reporting, the target
-changes, or the hour ends without a measured downturn, the room keeps its
-previous estimate. Completed estimates survive a Home Assistant restart.
+the end of the room's pulse, completes the observation. If the sensor stops
+reporting, the target changes, or the hour ends without a measured downturn,
+the room keeps its previous estimate. Completed estimates survive a Home Assistant
+restart.
 
 The pulse cutoff is the upper comfort limit minus the expected temperature
-rise after closure. For example, a room with a 21 C upper limit and a learned
-2 C rise can close its valve at 19 C. When a cold room starts above its own
+rise after the heat call ends. For example, a room with a 21 C upper limit and a
+learned 2 C rise can end its call at 19 C. When a cold room starts above its own
 cutoff, the controller waits for confirmed heat and at least 0.1 C of warming
 from that pulse's lowest reading before using the below-band cutoff. Each room
 can then coast while another radiator continues to heat.
@@ -174,8 +190,8 @@ below it, a single sensor step can cross both the opening and closing thresholds
 In this case the room must stay at or below its lower limit for two minutes to
 open, including when joining another room's run. A reading at least 0.1 C below
 the lower limit qualifies immediately. After a temperature cutoff, that room
-waits at least three minutes before reopening at the same target, even if the
-boiler had not yet activated. Closing at the cutoff remains immediate.
+waits at least three minutes before requesting a new pulse at the same target,
+even if the boiler had not yet activated. Its heat call ends immediately at cutoff.
 
 Pulse control accepts the thermostat's last room temperature report for 24 hours,
 including a report exactly 24 hours old. After that, the card marks the report
@@ -188,9 +204,9 @@ still need heat or its valve position conflicts with its command,
 `blocking_zone` identifies the room that returned the system to ordinary control.
 
 For a kitchen target of 17.0 C with the default comfort band, a stable 17.2 C
-kitchen should coast at 0% even if SmartPI still calculates a small heat demand.
-As it cools towards 16.9 C, the coordinator can request 100%. A closed valve
-whose last position report is old may be asked to open. A fresh full-open report
+kitchen should request 0% pulse heat even if SmartPI still calculates a small heat
+demand. As it cools towards 16.9 C, the coordinator can request a new pulse. A
+closed valve whose last position report is old may be asked to open. A fresh full-open report
 from a participating radiator is required before the pulse can start the boiler.
 
 ## Heat units and learning
@@ -290,7 +306,7 @@ The boiler overview and room details show each step of a heat call.
 | Boiler call and burner | The call is VTherm's request for heating. The burner reading comes from the optional space-heating flame or gas-rate sensor. Without it, actual firing is unknown. |
 | Water setpoint and supply | The setpoint is the commanded water temperature. The supply reading shows how hot the water is at the configured sensor. |
 | Room demand, command and feedback | SmartPI can calculate positive demand while the coordinator commands 0% and lets the room coast. The reported position shows the feedback available from the valve. Missing feedback leaves the position unknown. |
-| Decision and cutoff | Expand a room to see its decision and temperature limits. A cutoff below the upper limit allows for the temperature rise after the valve closes. |
+| Decision and cutoff | Expand a room to see its decision and temperature limits. A cutoff below the upper limit allows for the temperature rise after the heat call ends. |
 | SmartPI ETA | A best-case estimate of time to reach the current target under full heating. Check model reliability before using it. The coordinator does not currently schedule a next boiler start from this ETA. |
 
 To use the card with VTherm 10.6.6.post9, download the card file to

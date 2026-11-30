@@ -2,6 +2,7 @@
 """ Test the Power management """
 from unittest.mock import patch, call, AsyncMock, MagicMock, PropertyMock
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 import logging
 
 from homeassistant.components.number import SERVICE_SET_VALUE
@@ -17,6 +18,19 @@ from .const import *  # pylint: disable=wildcard-import, unused-wildcard-import
 from .commons import *  # pylint: disable=wildcard-import, unused-wildcard-import
 
 logging.getLogger().setLevel(logging.DEBUG)
+
+
+def test_parked_radiator_has_zero_mean_cycle_power():
+    thermostat = SimpleNamespace(name="Bedroom", proportional_algorithm=SimpleNamespace(on_percent=1.0))
+    manager = FeaturePowerManager(thermostat, None)
+    manager.post_init({CONF_DEVICE_POWER: 1200})
+
+    thermostat.boiler_flow_context = {"pulse_parked": True}
+    assert manager.mean_cycle_power == 0.0
+    thermostat.boiler_flow_context = {"pulse_parked": False}
+    assert manager.mean_cycle_power == 1200
+    thermostat.boiler_flow_context = None
+    assert manager.mean_cycle_power == 1200
 
 
 @pytest.mark.parametrize(

@@ -49,6 +49,27 @@ class ValveCommandMixin:
         positions = self._boiler_pulse_positions(require_fresh=False)
         return bool(positions) and max(positions) == 0.0
 
+    @property
+    def boiler_pulse_valves_report_full_open(self) -> bool:
+        """Last known endpoints for retaining an idle opening, even if old."""
+        positions = self._boiler_pulse_positions(require_fresh=False)
+        return bool(positions) and min(positions) == 1.0
+
+    async def async_reconfirm_boiler_pulse_opening(self):
+        """Reassert an unchanged open setting once on recall of a parked valve."""
+        for under in self.activable_underlying_entities or ():
+            context = self.boiler_flow_context or {}
+            if (not self.is_ready or str(self.hvac_mode) != "heat"
+                    or self.valve_open_percent != 100 or self.prop_algorithm.pulse_opening != 1.0
+                    or context.get("pulse_opening") != 1.0 or context.get("pulse_parked")):
+                return
+            readings = self._reported_valve_positions(under, require_fresh=True, require_full_travel=True)
+            if readings:
+                continue
+            last = self._reported_valve_positions(under, require_fresh=False, require_full_travel=True)
+            if last and min(last) == 1.0:
+                await under.send_percent_open()
+
     def _boiler_pulse_positions(self, *, require_fresh: bool) -> list[float]:
         positions = []
         for under in self.activable_underlying_entities or ():

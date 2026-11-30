@@ -69,6 +69,41 @@ async def test_full_open_credit_uses_all_reported_degrees_and_caps(hass):
     assert zone.boiler_pulse_has_reported_load is False
 
 
+@pytest.mark.freeze_time("2026-11-29 23:00:00")
+async def test_parked_recall_reasserts_only_stale_full_open_endpoints(hass, freezer):
+    class Zone(ValveCommandMixin):
+        is_ready = True
+        hvac_mode = "heat"
+        valve_open_percent = 100
+        prop_algorithm = SimpleNamespace(pulse_opening=1.0)
+        boiler_flow_context = {"pulse_opening": 1.0, "pulse_parked": True}
+
+    room = Zone()
+    room.hass = hass
+    stale, fresh = room.activable_underlying_entities = [
+        SimpleNamespace(entity_id=f"number.{name}", max_opening_degree=100,
+                        is_initialized=True, send_percent_open=AsyncMock()) for name in ("stale", "fresh")
+    ]
+    stale.closing_degree_entity_id = "number.paired_closing"
+    attributes = {"min": 0, "max": 100}
+    # Only the paired closing degree has an expired report.
+    hass.states.async_set(stale.closing_degree_entity_id, 0, attributes)
+    freezer.tick(timedelta(hours=1))
+    hass.states.async_set(stale.entity_id, 100, attributes)
+    hass.states.async_set(fresh.entity_id, 100, attributes)
+    assert room.boiler_pulse_valve_feedback is None
+    assert room.boiler_pulse_valves_report_full_open
+    await room.async_reconfirm_boiler_pulse_opening()
+    stale.send_percent_open.assert_not_awaited()
+    fresh.send_percent_open.assert_not_awaited()
+
+    room.boiler_flow_context["pulse_parked"] = False
+    await room.async_reconfirm_boiler_pulse_opening()
+    stale.send_percent_open.assert_awaited_once_with()
+    fresh.send_percent_open.assert_not_awaited()
+    assert room.boiler_pulse_valve_feedback is None
+
+
 @pytest.mark.parametrize(("other_opening", "closing", "cap", "extra", "closed"), [
     (0, 100, 100, {}, True),
     (10, 100, 100, {}, False),
