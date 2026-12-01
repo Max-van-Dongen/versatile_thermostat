@@ -1,0 +1,269 @@
+"""Plan full-open heating loads using estimated radiator outputs in watts."""
+
+from bisect import bisect_left
+from dataclasses import dataclass
+from functools import lru_cache
+from math import ceil, floor
+
+from .boiler_flow import finite
+from .boiler_pulse import OPEN_TIMEOUT, RETRY_DELAY
+
+
+@dataclass(frozen=True)
+class CapacityRoom:
+    key: str
+    current: float | None
+    target: float | None
+    rated_w: float = 0
+    helper_allowance: float | None = None
+    residual_rise: float = 0
+
+    def watts(self, supply, exponent):
+        """ΔT50 catalogue rating, assuming the design 10 °C supply/return spread."""
+        rated, current = finite(self.rated_w), finite(self.current)
+        if rated is None or rated <= 0 or current is None or current < -273.15:
+            return 0
+        delta = max(0.0, supply - 5.0 - current)
+        return floor(finite(rated * (delta / 50.0) ** exponent) or 0)
+
+    @property
+    def helper_ceiling(self):
+        allowance, target = finite(self.helper_allowance), finite(self.target)
+        if allowance is None or allowance < 0 or target is None:
+            return None
+        return target + allowance
+
+    def can_assist(self):
+        ceiling, current, rise = self.helper_ceiling, finite(self.current), finite(self.residual_rise)
+        return (ceiling is not None and current is not None and rise is not None
+                and current < ceiling - max(0, rise) - 1e-6)
+
+
+@lru_cache(maxsize=32)
+def _choose_helpers(shortfall, candidates):
+    """Fewest helpers, then least excess capacity; watt totals are integral."""
+    if shortfall <= 0 or sum(w for _, w in candidates) < shortfall:
+        return frozenset()
+    singles = [(w, key) for key, w in candidates if w >= shortfall]
+    if singles:
+        return frozenset([min(singles)[1]])
+
+    # The largest radiators establish the least possible number of helpers.
+    # Even an exceptionally large installation must not block Home Assistant's
+    # event loop searching for a better tie-break among sets of this size.
+    largest = sorted(candidates, key=lambda item: (-item[1], item[0]))
+    total = 0
+    best_keys = []
+    for key, watts in largest:
+        best_keys.append(key)
+        total += watts
+        if total >= shortfall:
+            break
+    count = len(best_keys)
+    if count == len(candidates):
+        return frozenset(best_keys)
+    best = total, tuple(sorted(best_keys))
+    if count == 2:
+        # With one radiator fixed, the smallest adequate partner is the
+        # first one at or above the remaining wattage.
+        ordered = sorted((w, key) for key, w in candidates)
+        for i, (w, key) in enumerate(ordered):
+            j = bisect_left(ordered, (shortfall - w, ""), lo=i + 1)
+            if j < len(ordered):
+                other_w, other_key = ordered[j]
+                best = min(best, (w + other_w, tuple(sorted((key, other_key)))))
+        return frozenset(best[1])
+    # At any given sum, a shorter prefix always dominates a longer one.
+    # Keep one representative per reachable sum, rather than trying 2**N sets.
+    prefixes = {0: ()}
+    work = 0
+    for key, watts in candidates:
+        work += len(prefixes)
+        for subtotal, prefix in tuple(prefixes.items()):
+            combined = subtotal + watts
+            keys = (*prefix, key)
+            if combined >= shortfall:
+                if len(keys) == count:
+                    best = min(best, (combined, keys))
+            elif len(keys) < count:
+                prior = prefixes.get(combined)
+                if prior is None or (len(keys), keys) < (len(prior), prior):
+                    prefixes[combined] = keys
+        # Bound only tie-break work for extreme power inputs; the minimum
+        # cardinality and the actual wattage requirement are always exact.
+        if work >= 200_000 or len(prefixes) > 32768:
+            break
+    return frozenset(best[1])
+
+
+@dataclass(frozen=True)
+class CapacityDecision:
+    callers: frozenset[str]
+    valves: frozenset[str]
+    helpers: frozenset[str]
+    override_room: str | None
+    reason: str
+    minimum_w: int
+    estimated_w: dict[str, int]
+    confirmed: frozenset[str]
+    waiting_seconds: dict[str, int]
+    helper_ceiling_c: dict[str, float]
+    wait_seconds: float
+    deficit_c: float
+
+    def permits(self, confirmed):
+        """Recheck actual valve evidence, including immediately before an ON write."""
+        selected = self.valves.intersection(confirmed)
+        if self.override_room:
+            return self.override_room in selected
+        return bool(self.callers & selected) and sum(self.estimated_w[k] for k in selected) >= self.minimum_w
+
+    @property
+    def diagnostics(self):
+        return {
+            "reason": self.reason, "minimum_w": self.minimum_w,
+            "planned_w": sum(self.estimated_w[k] for k in self.valves),
+            "confirmed_w": sum(self.estimated_w[k] for k in self.valves & self.confirmed),
+            "estimated_w": self.estimated_w, "callers": sorted(self.callers),
+            "helpers": sorted(self.helpers), "override_room": self.override_room,
+            "waiting_seconds": self.waiting_seconds, "helper_ceiling_c": self.helper_ceiling_c,
+            "wait_seconds": self.wait_seconds, "deficit_c": self.deficit_c,
+        }
+
+
+@dataclass
+class _SoloOverride:
+    room: str
+    reason: str
+    attempted: set[tuple[frozenset[str], frozenset[str]]]
+    heated: bool = False
+    opening_group: tuple[frozenset[str], frozenset[str]] | None = None
+    deadline: float | None = None
+
+    def try_new_group(self, now, group, boiler_on):
+        """One travel window per new viable group during an established solo run."""
+        if self.opening_group != group or (self.deadline is not None and now >= self.deadline):
+            self.opening_group = None
+            self.deadline = None
+        if self.heated and group and group not in self.attempted:
+            self.opening_group = group
+            self.attempted.add(group)
+        if self.opening_group and not boiler_on and self.deadline is None:
+            self.deadline = now + OPEN_TIMEOUT
+        return bool(self.opening_group)
+
+
+class CapacityPlanner:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._waiting_since = {}
+        self._opening_since = {}
+        self._retry_after = {}
+        self._last = None
+        self._decision = None
+        self._solo = None
+
+    def retain_callers(self, keys):
+        """During an invalid input interval, only preserve continuous genuine waits."""
+        self._waiting_since = {key: start for key, start in self._waiting_since.items() if key in keys}
+        self._opening_since.clear()
+        self._retry_after.clear()
+        self._decision = None
+        self._solo = None
+
+    def update(self, *, now, rooms, callers, confirmed, minimum_w, supply, exponent, wait_seconds,
+               deficit, boiler_on=False):
+        """Select emitters without counting unrelated, closed, or resting valves."""
+        if self._last is not None and now < self._last:
+            self.reset()
+        self._last = now
+        rooms = {room.key: room for room in rooms}
+        callers = frozenset(callers).intersection(rooms)
+        confirmed = frozenset(confirmed).intersection(rooms)
+        minimum_w = ceil(minimum_w)
+        watts = {key: room.watts(supply, exponent) for key, room in rooms.items()}
+        ceilings = {key: room.helper_ceiling for key, room in rooms.items() if room.helper_ceiling is not None}
+        previous = self._decision
+        self._waiting_since = {key: self._waiting_since.get(key, now) for key in callers}
+        if previous and boiler_on and previous.permits(confirmed):
+            for key in callers & previous.valves & confirmed:
+                self._waiting_since[key] = now
+            if self._solo and self._solo.room == previous.override_room:
+                self._solo.heated = True
+        elapsed = {key: int(now - start) for key, start in self._waiting_since.items()}
+
+        # A stuck helper must give another room a chance, even when it would
+        # have been the ideal-sized radiator on paper.
+        self._retry_after = {key: after for key, after in self._retry_after.items()
+                             if key in rooms and now < after and key not in confirmed and callers}
+        overdue_valves = {key for key, started in self._opening_since.items()
+                          if key not in confirmed and now - started >= OPEN_TIMEOUT}
+        for key in overdue_valves:
+            if key not in callers:
+                self._retry_after[key] = now + RETRY_DELAY
+        candidates = tuple(sorted((key, watts[key]) for key, room in rooms.items()
+                                  if key not in callers and key not in self._retry_after
+                                  and watts[key] and room.can_assist()))
+        expected_callers = callers - overdue_valves
+        required = minimum_w - sum(watts[key] for key in expected_callers)
+        helpers = _choose_helpers(required, candidates) if callers else frozenset()
+        # Avoid moving two valves during a run just to improve excess wattage
+        # slightly. Drop unnecessary helpers as soon as fewer will suffice.
+        if (previous and boiler_on and len(helpers) == len(previous.helpers) and helpers
+                and previous.helpers <= dict(candidates).keys() and previous.helpers <= confirmed
+                and sum(watts[key] for key in previous.helpers) >= required):
+            helpers = previous.helpers
+        selected = callers | helpers
+        reason = "no_heat_request"
+        override = None
+        enough_open = bool(callers & confirmed) and sum(watts[key] for key in selected & confirmed) >= minimum_w
+        if not enough_open and callers & confirmed:
+            # A different eligible combination may already be open. It can
+            # serve the whole load immediately without an undersized rescue.
+            open_gap = minimum_w - sum(watts[key] for key in callers & confirmed)
+            open_candidates = tuple((key, w) for key, w in candidates if key in confirmed)
+            available = _choose_helpers(open_gap, open_candidates)
+            if available:
+                helpers, selected, enough_open = available, callers | available, True
+        enough_planned = bool(expected_callers) and sum(watts[key] for key in expected_callers | helpers) >= minimum_w
+        if enough_planned:
+            reason = "capacity_ready" if enough_open else "waiting_for_capacity_valves"
+        elif callers:
+            reason = "waiting_for_capacity"
+
+        # If a new group could cover the minimum, pause solo heating first.
+        # Command the group after switch-off, then wait for full confirmations
+        # before starting again. A stuck group cannot trigger repeated OFF/ON.
+        offer = (callers, helpers) if enough_planned else None
+        if enough_open or (self._solo and self._solo.room not in callers):
+            self._solo = None
+        if self._solo:
+            if self._solo.try_new_group(now, offer, boiler_on):
+                reason = "waiting_for_capacity_valves"
+                if boiler_on:
+                    selected = frozenset([self._solo.room])
+                    helpers = frozenset()
+            else:
+                override, reason = self._solo.room, self._solo.reason
+        elif callers and not enough_open:
+            def temperature_deficit(key):
+                current, target = finite(rooms[key].current), finite(rooms[key].target)
+                return 0 if current is None or target is None else target - current
+
+            cold = {key for key in callers if temperature_deficit(key) > deficit + 1e-6}
+            overdue = {key for key in callers if now - self._waiting_since[key] >= wait_seconds}
+            eligible = cold | overdue
+            if eligible:
+                # Prefer a room able to accept heat, then the longest waiting.
+                override = min(eligible, key=lambda k: (k not in confirmed, self._waiting_since[k], -temperature_deficit(k), k))
+                reason = "capacity_deficit_override" if override in cold else "capacity_wait_override"
+                self._solo = _SoloOverride(override, reason, {offer} if offer else set())
+        if override:
+            selected = frozenset([override])
+            helpers = frozenset()
+        self._opening_since = {key: self._opening_since.get(key, now) for key in selected - confirmed}
+        self._decision = CapacityDecision(callers, selected, helpers, override, reason, minimum_w, watts,
+                                          confirmed, elapsed, ceilings, wait_seconds, deficit)
+        return self._decision

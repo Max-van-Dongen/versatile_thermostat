@@ -1,6 +1,7 @@
 """This module manages the central boiler feature of the Versatile Thermostat integration."""
 
 import asyncio
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -63,6 +64,7 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
         self._waiting_boiler_command_entity_id: str | None = None
         # The activation delay is over but the activation could not be sent
         self._activation_delay_elapsed: bool = False
+        self._rollback_pending = False
 
         # True while the VTherms are starting (HA startup, reload of all VTherms):
         # the demand sensors only see a part of the VTherms and a low value is not a real one
@@ -75,8 +77,9 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
     def post_init(self, entry_infos: dict):
         """Reinit of the manager. Called at each reload: _is_on survives it, as the boiler device did not change"""
         existing_activation_commands = (self._service_activate, self._service_deactivate)
-        if self._boiler_flow.pulse:
-            self._boiler_flow.pulse.stop()
+        old_pulse = self._boiler_flow.pulse
+        if old_pulse:
+            old_pulse.stop()
         self._boiler_flow = BoilerFlowManager(self._hass, entry_infos)
         self._service_activate = check_and_extract_service_configuration(
             entry_infos.get(CONF_CENTRAL_BOILER_ACTIVATION_SRV)
@@ -87,6 +90,10 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
         if existing_activation_commands != (self._service_activate, self._service_deactivate):
             # The configured commands have changed: what is known about the device is not valid anymore
             self._is_on = None
+            self._rollback_pending = False
+        elif old_pulse and self._boiler_flow.pulse:
+            # Reloading the coordinator does not stop or reset a physical pump timer.
+            self._boiler_flow.pulse.restore_circulation(old_pulse)
         self._activation_delay_sec = entry_infos.get(CONF_CENTRAL_BOILER_ACTIVATION_DELAY_SEC, 0)
         self._keep_alive_boiler_delay_sec = entry_infos.get(CONF_KEEP_ALIVE_BOILER_DELAY_SEC, DEFAULT_KEEP_ALIVE_BOILER_DELAY_SEC)
         self._is_configured = bool(self._service_activate or self._service_deactivate)
@@ -222,6 +229,30 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
                 data=data,
             )
 
+        async def _deactivate():
+            if not self._is_boiler_command_entity_available(self._service_deactivate):
+                self._wait_for_boiler_command_entity(self._service_deactivate)
+                return
+            await self.call_service(self._service_deactivate)
+            self._rollback_pending = False
+            self._is_on = False
+            if self._boiler_flow.pulse:
+                self._boiler_flow.pulse.set_boiler_on(False)
+            self._stop_waiting_for_boiler_command_entity()
+            self._last_activated_service = self._service_deactivate if self._keep_alive_boiler_state_enabled else None
+            _send_vtherm_event(data={"central_boiler": False})
+
+        async def _rollback_activation():
+            # The positive flow write already succeeded. An unacknowledged
+            # rollback must take precedence over demand, delays and keep-alives.
+            self._rollback_pending = True
+            self._is_on = None
+            self._last_activated_service = None
+            try:
+                await _deactivate()
+            except HomeAssistantError as err:
+                _LOGGER.warning("%s - Failed to roll back boiler activation, will retry OFF: %s", self, err)
+
         async def _activate_later(_):
             """Activate the central boiler after a delay"""
             if self._call_later_handle:
@@ -243,14 +274,13 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
             await self._boiler_flow.refresh(True, force=True)
             if not self._boiler_flow.can_heat:
                 return
+            if self._boiler_flow.pulse:
+                # The flow number can itself enable heating before the separate
+                # activation service is sent, including during the recheck below.
+                self._boiler_flow.pulse.pump_overrun.started()
             if self._boiler_flow.enabled and not (self._is_demand_known() and self._heating_requested() and self._boiler_flow.pulse_permits_heat()):
                 # The flow write awaited I/O; all valves may have closed meanwhile.
-                await self.call_service(self._service_deactivate)
-                self._is_on = False
-                if self._boiler_flow.pulse:
-                    self._boiler_flow.pulse.set_boiler_on(False)
-                self._last_activated_service = self._service_deactivate if self._keep_alive_boiler_state_enabled else None
-                _send_vtherm_event(data={"central_boiler": False})
+                await _rollback_activation()
                 return
 
             _LOGGER.info("%s - central boiler will be turned on", self)
@@ -268,6 +298,8 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
                     data={"central_boiler": True},
                 )
             except HomeAssistantError as err:
+                if self._boiler_flow.enabled:
+                    await _rollback_activation()
                 _LOGGER.error(
                     "%s - Impossible to activate boiler due to error %s. "
                     "Central boiler will not being controlled by VTherm. "
@@ -290,11 +322,19 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
             )
             return False
 
-        if not self._is_demand_known():
-            _LOGGER.debug("%s - the demand is not known yet. Central boiler state is not calculated", self)
+        if self._rollback_pending:
+            await _rollback_activation()
             return
 
-        active = self._heating_requested()
+        if self._is_demand_known():
+            active = self._heating_requested()
+        elif self._boiler_flow.pulse and self._boiler_flow.pulse.capacity and self._is_on is not None:
+            # Capacity-managed heat always needs trustworthy demand. Replan
+            # with unknown demand so circulation continues while heating stops.
+            active = self._boiler_flow.plan_pulse(None, self._is_on)
+        else:
+            _LOGGER.debug("%s - the demand is not known yet. Central boiler state is not calculated", self)
+            return
 
         # A number.set_value flow command can itself enable a boiler. Preserve
         # the activation delay: the first write belongs in _activate_later.
@@ -338,10 +378,6 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
                         self._call_later_handle()
                         self._call_later_handle = None
 
-                    if not self._is_boiler_command_entity_available(self._service_deactivate):
-                        self._wait_for_boiler_command_entity(self._service_deactivate)
-                        return
-
                     write_event_log(
                         _LOGGER,
                         self,
@@ -349,18 +385,7 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
                         f"total_power= {self.total_power_active_for_boiler}/{self.total_power_active_for_boiler_threshold})",
                     )
 
-                    # call deactivation service
-                    await self.call_service(self._service_deactivate)
-                    _LOGGER.info("%s - central boiler have been turned off", self)
-                    self._is_on = active
-                    if self._boiler_flow.pulse:
-                        self._boiler_flow.pulse.set_boiler_on(False)
-                    self._stop_waiting_for_boiler_command_entity()
-                    if self._keep_alive_boiler_state_enabled:
-                        self._last_activated_service = self._service_deactivate
-                    _send_vtherm_event(
-                        data={"central_boiler": active},
-                    )
+                    await _deactivate()
             except HomeAssistantError as err:
                 _LOGGER.error(
                     "%s - Impossible to activate/deactivate boiler due to error %s. "
@@ -442,9 +467,9 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
         if self._last_activated_service:
             if (self._boiler_flow.pulse and self._last_activated_service is self._service_activate
                     and (not self._is_demand_known()
-                         or not (self.is_nb_active_active_for_boiler_exceeded or self.is_total_power_active_for_boiler_exceeded)
                          or not self._boiler_flow.can_heat
-                         or not self._boiler_flow.pulse_permits_heat())):
+                         or not self._boiler_flow.pulse.demand_permitted(
+                             self.is_nb_active_active_for_boiler_exceeded or self.is_total_power_active_for_boiler_exceeded))):
                 return
             try:
                 await self.call_service(self._last_activated_service)
@@ -468,7 +493,9 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
         if not service_config:
             return
 
-        service_data = service_config["data"]
+        # HA may merge the target into service_data. Keep the saved command
+        # immutable so a reload can recognize the same physical boiler.
+        service_data = dict(service_config["data"])
         if service_config.get("is_template"):
             # The template is rendered each time the command is sent (activation, deactivation and keep-alive)
             try:
@@ -506,6 +533,8 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
             },
             **({"blocking": True} if self._boiler_flow.enabled else {}),
         )
+        if self._boiler_flow.pulse and service_config is self._service_deactivate:
+            self._boiler_flow.pulse.pump_overrun.stopped(time.monotonic())
 
     async def reload_central_boiler_binary_listener(self):
         """Reloads the BinarySensor entity which listen to the number of

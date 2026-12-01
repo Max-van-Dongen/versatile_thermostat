@@ -169,7 +169,7 @@ class BoilerFlowManager:
             pulse = self.pulse.decision if self.pulse else None
             if active and self.pulse and not self.pulse.permits_heat():
                 # Setting the flow number can itself enable the boiler.
-                self._publish(now, measured, False, "waiting_for_valve")
+                self._publish(now, measured, False, self.pulse.reason if self.pulse.capacity else "waiting_for_valve")
                 return
             if sensor_invalid and pulse is not None:
                 # The measurement can disappear while waiting for the lock.
@@ -177,7 +177,7 @@ class BoilerFlowManager:
                 return
             if sensor_invalid:
                 desired, reason = self.settings.reference, "flow_sensor_unavailable"
-            elif pulse is not None and (pulse.call_for_heat or not self.pulse.native_zones):
+            elif pulse is not None and (self.pulse.capacity or pulse.call_for_heat or not self.pulse.native_zones):
                 desired, reason = pulse.flow_temperature, pulse.reason
             elif pulse is not None:
                 # A native room can still request heat while the coordinated

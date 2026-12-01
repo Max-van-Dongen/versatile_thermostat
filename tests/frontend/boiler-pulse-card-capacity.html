@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Boiler pulse card capacity decisions</title>
+<p id="result">Running</p>
+<vtherm-boiler-pulse-card></vtherm-boiler-pulse-card>
+<script src="../../custom_components/versatile_thermostat/www/boiler-pulse-card.js"></script>
+<script>
+  function check(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  function testCapacity() {
+    const card = document.querySelector("vtherm-boiler-pulse-card");
+    const boiler = "binary_sensor.boiler", office = "climate.office", kitchen = "climate.kitchen";
+    card.setConfig({entity: boiler});
+    const climate = {state: "heat", attributes: {current_temperature: 17, temperature: 17}};
+    const base = {minimum_w: 7000, planned_w: 7200, confirmed_w: 2500, helpers: [kitchen],
+      callers: [office], estimated_w: {[office]: 2500, [kitchen]: 4700}, helper_ceiling_c: {[kitchen]: 18}};
+    function render(pulse) {
+      card.hass = {states: {[office]: climate, [kitchen]: climate,
+        [boiler]: {state: "off", attributes: {central_boiler_manager: {is_on: false, dynamic_flow: {pulse}}}}}};
+    }
+    const root = card.shadowRoot;
+    const room = id => root.querySelector('details[data-key="' + id + '"]');
+    render({capacity: {...base, reason: "waiting_for_capacity_valves"},
+      requested_valves: [office, kitchen], reported_opening: {[office]: 1, [kitchen]: 0.1}});
+    const bar = root.querySelector(".capacity progress");
+    check(bar.value === 2500 && bar.max === 7000, "Valve travel must not inflate confirmed capacity");
+    check(room(kitchen).querySelector(".badge").textContent === "Opening to help", "Missing helper role");
+    check(room(kitchen).querySelector(".facts").textContent.includes("Helper temperature limit18°C"), "Missing helper ceiling");
+
+    render({capacity: {...base, helpers: [], override_room: office, reason: "capacity_wait_override"},
+      requested_valves: [office], reported_opening: {[office]: 1}});
+    check(room(office).querySelector(".badge").textContent === "Single-room override", "Missing override room");
+    check(root.querySelector(".capacity .decision").textContent.includes("after waiting"), "Missing override cause");
+    check(root.querySelector(".capacity progress") === bar, "Capacity update replaced the original meter");
+
+    render({requested_valves: [], pump_overrun: {configured_sec: 60, active: true, remaining_sec: 24, held_valve: office}});
+    check(root.querySelector(".status-line").textContent.includes("Pump overrun 24 s"), "Missing pump timer");
+    check(room(office).querySelector(".badge").textContent === "Pump flow path", "Missing pump room");
+    check(root.querySelector(".section-head").textContent.includes("0 requested"), "Pump overrun counted as a heat request");
+    check(!root.querySelector(".capacity"), "Missing coordinator data should hide capacity");
+  }
+  const result = document.getElementById("result");
+  try {
+    testCapacity();
+    result.textContent = "PASS";
+  } catch (error) {
+    result.textContent = "FAIL: " + error.message;
+    console.error(error);
+  }
+</script>
+</html>

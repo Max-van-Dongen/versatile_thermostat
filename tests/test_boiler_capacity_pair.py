@@ -1,0 +1,296 @@
+"""Exercise radiator capacity with the actual SmartPI and central boiler write paths."""
+
+from datetime import timedelta
+from unittest.mock import patch
+
+import pytest
+
+from homeassistant.const import UnitOfTemperature
+from homeassistant.util import dt as dt_util
+
+from custom_components.versatile_thermostat.boiler_capacity_settings import (
+    HELPER_ALLOWANCE, HELPER_ENABLED, MINIMUM_CAPACITY, OVERRIDE_DEFICIT,
+    OVERRIDE_WAIT, PUMP_OVERRUN, RADIATOR_RATING,
+)
+
+from .test_boiler_pulse_pair import ReportedValveRoom, commands, pulse_system
+from .test_central_boiler_startup import MANAGER_MODULE
+
+
+pytestmark = [
+    pytest.mark.freeze_time("2026-12-01 09:00:00"),
+    pytest.mark.parametrize("pulse_system", [{
+        MINIMUM_CAPACITY: 7000, OVERRIDE_WAIT: 30, OVERRIDE_DEFICIT: 1.0, PUMP_OVERRUN: 0,
+    }], indirect=True),
+]
+
+
+@pytest.fixture
+def rooms(hass, pulse_system):
+    manager, office, kitchen, calls = pulse_system
+    office.entity_id = "climate.office"
+    office.target_temperature = 20
+    office.current_temperature = 19.7
+    office.entry_infos = {RADIATOR_RATING: 2500}
+    kitchen.target_temperature = kitchen.current_temperature = 17
+    kitchen.entry_infos = {RADIATOR_RATING: 1800, HELPER_ENABLED: True, HELPER_ALLOWANCE: 1.0}
+    kitchen.prop_algorithm._set_linear_output(0.0)
+    living = ReportedValveRoom(hass, manager, "living", 17, 0)
+    living.target_temperature = 17
+    living.entry_infos = {RADIATOR_RATING: 4800, HELPER_ENABLED: True, HELPER_ALLOWANCE: 1.0}
+    hass.data["climate"].entities.append(living)
+    return manager, office, kitchen, living, calls
+
+
+async def evaluate(hass, manager):
+    await manager.calculate_central_boiler_state(None)
+    await hass.async_block_till_done()
+
+
+async def test_office_and_smallest_sufficient_helper_must_confirm_capacity(hass, rooms):
+    manager, office, kitchen, living, calls = rooms
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        # All devices initially report closed. A real request still prepares
+        # the caller and helper before the active device count increases.
+        await evaluate(hass, manager)
+        assert office.valve_open_percent == living.valve_open_percent == 100
+        assert kitchen.valve_open_percent == 0
+        assert living.prop_algorithm.boiler_heat_request(1)["demand"] == 0
+        manager._nb_active_device_number_entity.native_value = 2
+        office.boiler_pulse_valve_feedback = 1.0
+        living.boiler_pulse_valve_feedback = 0.99
+        await manager._keep_alive_boiler(None)
+        timer.assert_not_called()
+        assert set(commands(calls)) <= {0}
+
+        living.boiler_pulse_valve_feedback = 1.0
+        await evaluate(hass, manager)
+        timer.assert_called_once()
+        # Losing even one percent during the delayed start must cancel the write.
+        living.boiler_pulse_valve_feedback = 0.99
+        await timer.call_args.args[2](None)
+        assert not manager.is_on
+        assert set(commands(calls)) <= {0}
+        living.boiler_pulse_valve_feedback = 1.0
+        await evaluate(hass, manager)
+        await timer.call_args.args[2](None)
+        assert manager.is_on and commands(calls)[-1] == 75
+
+        # Its normal pulse band ends at 17.2 C. The independent helper
+        # allowance lets it continue past that, then withdraws it by 18 C.
+        living.current_temperature = 17.3
+        await evaluate(hass, manager)
+        assert manager.is_on and living.valve_open_percent == 100
+        living.current_temperature = 18
+        await evaluate(hass, manager)
+        assert not manager.is_on and commands(calls)[-1] == 0
+        assert living.valve_open_percent == 0
+        assert office.current_temperature < office.target_temperature
+
+
+async def test_selected_helper_can_heat_past_normal_smartpi_cut_then_coast_to_its_own_ceiling(hass, rooms):
+    manager, office, kitchen, living, calls = rooms
+    office.current_temperature = office.target_temperature
+    living.current_temperature = 17.4
+    living.prop_algorithm.guards._guard_cut_active = True
+    scheduler = manager.boiler_flow.pulse.scheduler
+    learned = scheduler.dump_learning()
+    learned["residual"][living.entity_id] = 0.3
+    scheduler.restore_learning(learned)
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        assert living.valve_open_percent == 0
+        assert not manager.is_on
+        office.current_temperature = 19.7
+        await evaluate(hass, manager)
+        assert living.valve_open_percent == 100
+        assert kitchen.valve_open_percent == 0
+        assert living.prop_algorithm.boiler_heat_request(1)["demand"] == 0
+        assert not timer.called and set(commands(calls)) <= {0}
+        office.boiler_pulse_valve_feedback = living.boiler_pulse_valve_feedback = 1.0
+        manager._nb_active_device_number_entity.native_value = 2
+        await evaluate(hass, manager)
+        await timer.call_args.args[2](None)
+        assert manager.is_on and commands(calls)[-1] == 75
+        # A learned 0.3 C residual brings the release point down from 18 to 17.7 C.
+        living.current_temperature = 17.71
+        await evaluate(hass, manager)
+        assert living.valve_open_percent == 0
+        assert not manager.is_on and commands(calls)[-1] == 0
+
+
+@pytest.mark.parametrize("override", ["time", "temperature"])
+async def test_unsatisfied_capacity_can_heat_one_room_after_override(hass, rooms, freezer, override):
+    manager, office, kitchen, living, calls = rooms
+    kitchen.current_temperature = living.current_temperature = 18
+    manager._nb_active_device_number_entity.native_value = 1
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        assert office.valve_open_percent == 100
+        office.boiler_pulse_valve_feedback = 1.0
+        if override == "time":
+            # Keep the actual supply sensor and coordinator observations live.
+            for minute in [4, 4, 4, 4, 4, 4, 4, 1]:
+                freezer.tick(timedelta(minutes=minute))
+                hass.states.async_set("sensor.water", 35, {"unit_of_measurement": UnitOfTemperature.CELSIUS})
+                office.last_temperature_measure = dt_util.utcnow()
+                await evaluate(hass, manager)
+            timer.assert_not_called()
+            freezer.tick(timedelta(minutes=1))
+        else:
+            office.current_temperature = 19.0
+            await evaluate(hass, manager)
+            timer.assert_not_called()
+            office.current_temperature = 18.9
+        assert set(commands(calls)) <= {0}
+        await evaluate(hass, manager)
+        assert kitchen.valve_open_percent == living.valve_open_percent == 0
+        timer.assert_called_once()
+        await timer.call_args.args[2](None)
+        assert commands(calls)[-1] == 75 and manager.is_on
+
+
+async def test_override_waits_for_other_callers_to_close_and_full_selected_readback(hass, rooms):
+    manager, office, kitchen, living, calls = rooms
+    living.current_temperature = 18
+    kitchen.current_temperature = 16.7
+    manager._nb_active_device_number_entity.native_value = 2
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        assert office.valve_open_percent == kitchen.valve_open_percent == 100
+        office.boiler_pulse_valve_feedback = kitchen.boiler_pulse_valve_feedback = 1.0
+        await evaluate(hass, manager)
+        timer.assert_not_called()
+        office.current_temperature = 18.9
+        await evaluate(hass, manager)
+        assert office.valve_open_percent == 100 and kitchen.valve_open_percent == 0
+        await manager._keep_alive_boiler(None)
+        timer.assert_not_called()
+        kitchen.boiler_pulse_valve_feedback = 0.0
+        office.boiler_pulse_valve_feedback = 0.03
+        await evaluate(hass, manager)
+        timer.assert_not_called()
+        assert set(commands(calls)) <= {0}
+        office.boiler_pulse_valve_feedback = 1.0
+        await evaluate(hass, manager)
+        timer.assert_called_once()
+        await timer.call_args.args[2](None)
+        assert manager.is_on and commands(calls)[-1] == 75
+
+
+async def test_cold_override_closes_an_unconfirmed_helper_even_if_its_rating_would_suffice(hass, rooms):
+    manager, office, kitchen, living, calls = rooms
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        assert living.valve_open_percent == 100
+        manager._nb_active_device_number_entity.native_value = 2
+        office.boiler_pulse_valve_feedback = 1.0
+        living.boiler_pulse_valve_feedback = 0.3
+        office.current_temperature = 18.9
+        await evaluate(hass, manager)
+        assert office.valve_open_percent == 100
+        assert living.valve_open_percent == kitchen.valve_open_percent == 0
+        timer.assert_not_called()
+        living.boiler_pulse_valve_feedback = 0.0
+        await evaluate(hass, manager)
+        timer.assert_called_once()
+        await timer.call_args.args[2](None)
+        assert manager.is_on and commands(calls)[-1] == 75
+
+
+async def test_new_genuine_call_after_solo_rescue_restarts_only_with_the_confirmed_group(hass, rooms):
+    manager, office, kitchen, living, calls = rooms
+    office.current_temperature = 18.9
+    kitchen.current_temperature = living.current_temperature = 18
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        office.boiler_pulse_valve_feedback = 1.0
+        manager._nb_active_device_number_entity.native_value = 1
+        await evaluate(hass, manager)
+        await timer.call_args.args[2](None)
+        assert manager.is_on and commands(calls)[-1] == 75
+
+        # A scheduled setpoint increase makes the living room a genuine caller.
+        living.target_temperature = 19
+        await evaluate(hass, manager)
+        assert not manager.is_on and commands(calls)[-1] == 0
+        assert office.valve_open_percent == 100
+        await evaluate(hass, manager)
+        assert living.valve_open_percent == 100
+        assert kitchen.valve_open_percent == 0
+        living.boiler_pulse_valve_feedback = 0.6
+        manager._nb_active_device_number_entity.native_value = 2
+        await evaluate(hass, manager)
+        assert timer.call_count == 1
+        living.boiler_pulse_valve_feedback = 1.0
+        await evaluate(hass, manager)
+        assert timer.call_count == 2
+        await timer.call_args.args[2](None)
+        assert manager.is_on and commands(calls)[-1] == 75
+        assert not manager.boiler_flow.pulse.diagnostics["capacity"]["override_room"]
+
+
+@pytest.mark.parametrize("change", ["window", "ceiling", "reference"])
+async def test_selected_helper_revalidated_immediately_before_boiler_write(hass, rooms, monkeypatch, change):
+    manager, office, _, living, calls = rooms
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        manager._nb_active_device_number_entity.native_value = 2
+        office.boiler_pulse_valve_feedback = living.boiler_pulse_valve_feedback = 1.0
+        await evaluate(hass, manager)
+        timer.assert_called_once()
+        if change == "window":
+            living.window_state = "on"
+        elif change == "ceiling":
+            living.current_temperature = 18.0
+        else:
+            monkeypatch.setattr(living.prop_algorithm, "boiler_heat_request",
+                                lambda _: {"demand": 0.0, "reference_required": True})
+        # The controller can see a new room state before its normal update
+        # has replanned the remaining radiator capacity.
+        assert not manager.boiler_flow.pulse_permits_heat()
+        await timer.call_args.args[2](None)
+        assert not manager.is_on and set(commands(calls)) <= {0}
+
+
+@pytest.mark.parametrize(("water", "watts", "can_heat"), [
+    ("35", 2500, False),
+    ("unavailable", 2500, False),
+    ("unavailable", 8000, False),
+    ("35", 8000, True),
+])
+async def test_native_reference_call_requires_rated_load_and_valid_water(hass, rooms, monkeypatch, water, watts, can_heat):
+    manager, office, kitchen, living, calls = rooms
+    kitchen.current_temperature = living.current_temperature = 18
+    office.valve_open_percent = 100
+    office.boiler_pulse_valve_feedback = 1.0
+    office.entry_infos[RADIATOR_RATING] = watts
+    monkeypatch.setattr(office.prop_algorithm, "boiler_heat_request",
+                        lambda _: {"demand": 1.0, "reference_required": True})
+    hass.states.async_set("sensor.water", water, {"unit_of_measurement": UnitOfTemperature.CELSIUS})
+    manager._nb_active_device_number_entity.native_value = 1
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        await manager._keep_alive_boiler(None)
+        if can_heat:
+            timer.assert_called_once()
+            await timer.call_args.args[2](None)
+            assert manager.is_on and commands(calls)[-1] == 75
+        else:
+            timer.assert_not_called()
+            assert set(commands(calls)) <= {0}
+
+
+async def test_helpers_with_capacity_but_no_room_call_cannot_start_boiler(hass, rooms):
+    manager, office, kitchen, living, calls = rooms
+    office.current_temperature = office.target_temperature
+    office.prop_algorithm._set_linear_output(0.0)
+    kitchen.entry_infos[RADIATOR_RATING] = 8000
+    kitchen.boiler_pulse_valve_feedback = living.boiler_pulse_valve_feedback = 1.0
+    manager._nb_active_device_number_entity.native_value = 2
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        await manager._keep_alive_boiler(None)
+        timer.assert_not_called()
+        assert not manager.is_on
+        assert set(commands(calls)) <= {0}

@@ -2,6 +2,10 @@
 
 import voluptuous as vol
 
+from .boiler_capacity_settings import (
+    DEFAULT_HELPER_ALLOWANCE, DEFAULT_OVERRIDE_DEFICIT, DEFAULT_OVERRIDE_WAIT, DEFAULT_PUMP_OVERRUN,
+    HELPER_ALLOWANCE, HELPER_ENABLED, MINIMUM_CAPACITY, OVERRIDE_DEFICIT, OVERRIDE_WAIT, PUMP_OVERRUN, RADIATOR_RATING,
+)
 from .boiler_flow import (
     FLOW_ENABLED, FLOW_ENTITY, FLOW_SENSOR, FLOW_MIN, FLOW_MAX, FLOW_REFERENCE,
     FLOW_OPENING, FLOW_EXPONENT, FLOW_SETTLE, PULSE_ENABLED, PULSE_FLAME, PULSE_GAS_RATE,
@@ -39,6 +43,20 @@ from homeassistant.components.binary_sensor import DOMAIN as BINARY_SENSOR_DOMAI
 
 
 from .const import *  # pylint: disable=wildcard-import, unused-wildcard-import
+
+
+def _quantity(unit: str, step: float = 1) -> selector.NumberSelector:
+    """A nonnegative quantity in its configured unit, entered as a number."""
+    return selector.NumberSelector(selector.NumberSelectorConfig(
+        min=0, step=step, mode=selector.NumberSelectorMode.BOX, unit_of_measurement=unit,
+    ))
+
+
+_RADIATOR_CAPACITY_FIELDS = {
+    vol.Optional(RADIATOR_RATING, default=0): _quantity("W"),
+    vol.Optional(HELPER_ENABLED, default=False): cv.boolean,
+    vol.Optional(HELPER_ALLOWANCE, default=DEFAULT_HELPER_ALLOWANCE): _quantity("°C", 0.1),
+}
 
 
 def get_prop_function_options() -> list[str]:
@@ -80,7 +98,7 @@ def build_step_thermostat_switch_schema() -> vol.Schema:
     )
 
 
-def build_step_thermostat_valve_schema() -> vol.Schema:
+def build_step_thermostat_valve_schema(*, central_boiler: bool = False) -> vol.Schema:
     """Build the valve thermostat schema with dynamic algorithms."""
     return vol.Schema(
         {
@@ -99,11 +117,12 @@ def build_step_thermostat_valve_schema() -> vol.Schema:
             vol.Optional(CONF_MAX_CLOSING_DEGREE, default=100): vol.All(
                 cv.positive_int, vol.Range(min=0, max=100)
             ),
+            **(_RADIATOR_CAPACITY_FIELDS if central_boiler else {}),
         }
     )
 
 
-def build_step_valve_regulation_schema() -> vol.Schema:
+def build_step_valve_regulation_schema(*, central_boiler: bool = False) -> vol.Schema:
     """Build the valve regulation schema with dynamic algorithms."""
     return vol.Schema(
         {
@@ -124,6 +143,7 @@ def build_step_valve_regulation_schema() -> vol.Schema:
             vol.Optional(CONF_MAX_CLOSING_DEGREE, default=100): vol.All(
                 cv.positive_int, vol.Range(min=0, max=100)
             ),
+            **(_RADIATOR_CAPACITY_FIELDS if central_boiler else {}),
         }
     )
 
@@ -247,6 +267,10 @@ STEP_CENTRAL_BOILER_SCHEMA = vol.Schema(
         vol.Optional(PULSE_ENABLED, default=False): cv.boolean,
         vol.Optional(PULSE_OVERSHOOT, default=0.2): vol.All(vol.Coerce(float), vol.Range(min=0.1, max=1.0)),
         vol.Optional(PULSE_UNDERSHOOT, default=0.1): vol.All(vol.Coerce(float), vol.Range(min=0.1, max=1.0)),
+        vol.Optional(MINIMUM_CAPACITY, default=0): _quantity("W"),
+        vol.Optional(OVERRIDE_WAIT, default=DEFAULT_OVERRIDE_WAIT): _quantity("min"),
+        vol.Optional(OVERRIDE_DEFICIT, default=DEFAULT_OVERRIDE_DEFICIT): _quantity("°C", 0.1),
+        vol.Optional(PUMP_OVERRUN, default=DEFAULT_PUMP_OVERRUN): _quantity("s"),
         vol.Optional(PULSE_FLAME): selector.EntitySelector(selector.EntitySelectorConfig(domain="binary_sensor")),
         vol.Optional(PULSE_GAS_RATE): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
         vol.Required(CONF_CENTRAL_BOILER_ACTIVATION_DELAY_SEC, default=0): selector.NumberSelector(

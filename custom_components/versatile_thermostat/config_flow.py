@@ -846,8 +846,9 @@ class VersatileThermostatBaseConfigFlow(FlowHandler):
                 "type", build_step_thermostat_switch_schema(), user_input, self.async_step_menu
             )
         elif self._infos[CONF_THERMOSTAT_TYPE] == CONF_THERMOSTAT_VALVE:
+            schema = build_step_thermostat_valve_schema(central_boiler=self._infos.get(CONF_USED_BY_CENTRAL_BOILER, False))
             return await self.generic_step(
-                "type", build_step_thermostat_valve_schema(), user_input, self.async_step_menu
+                "type", schema, user_input, self.async_step_menu
             )
         else:
             return await self.generic_step(
@@ -899,7 +900,7 @@ class VersatileThermostatBaseConfigFlow(FlowHandler):
             regulation_threshold = self._infos.get(CONF_AUTO_REGULATION_DTEMP, 0)
             values[CONF_OPENING_THRESHOLD_DEGREE] = max(values[CONF_OPENING_THRESHOLD_DEGREE], regulation_threshold)
 
-        schema = build_step_valve_regulation_schema()
+        schema = build_step_valve_regulation_schema(central_boiler=self._infos.get(CONF_USED_BY_CENTRAL_BOILER, False))
         self._infos[COMES_FROM] = None
         next_step = self.async_step_menu
 

@@ -122,6 +122,71 @@ last qualifying radiator loses confirmation, VTherm cancels a pending start or
 requests OFF on reevaluation. A switch or thermostat without valve feedback cannot
 authorize heat on its own in this mode.
 
+### Minimum radiator capacity and helper rooms
+
+To run a 7 kW minimum-output boiler with full-open pulses:
+
+1. Install **VTherm 10.6.6.post17** and **SmartPI 0.6.6.post4**, or later
+   compatible versions of both forks, and restart Home Assistant. The
+   paired SmartPI controller understands the separate helper limit above a
+   room's usual control band.
+2. In **Central configuration > Central boiler**, set **Minimum boiler output** to
+   **7000 W**. A value of 0 disables the capacity check. Normal heating runs
+   still use the existing active-device and power thresholds.
+3. In each direct-valve thermostat's **Underlyings**, or **Valve regulation
+   configuration** for a climate thermostat with a valve, enter **Radiator output
+   at 75/65/20°C** in watts. Enter the manufacturer's rating for each room. For a
+   system with one radiator in the kitchen and one in the living room, each room
+   gets its own rating. An unrated radiator contributes zero estimated watts.
+4. Switch on **Allow this room to help another room heat** only in the rooms you
+   want to recruit, such as the kitchen and living room. Give each its own
+   **Maximum helper temperature above target**. For a living room targeting 17°C,
+   an allowance of 1°C gives an 18°C helper ceiling. This setting is independent
+   of the normal pulse comfort band.
+5. Set the **Maximum wait for radiator capacity**, **Room temperature deficit
+   for solo heating**, and **Pump overrun after boiler shutdown**. Defaults are
+   30 minutes, 1°C and 60 seconds respectively.
+
+When the office calls, VTherm first counts the estimated output of the calling
+rooms. If more capacity is needed, it selects the fewest eligible helper rooms
+that reach the minimum, then the combination with the least excess capacity.
+Only selected radiators with both a full-open command and a fresh full-open
+report count toward a normal start. Helpers need a calling room. A helper can
+stop early to allow for the temperature rise the room previously showed after
+the heat call ended. Measured room temperature can coast past its ceiling.
+
+The 75/65/20°C rating describes output at 75°C supply, 65°C return and 20°C
+room temperature. For planning, VTherm estimates full-open output using the
+requested supply temperature, a 10°C supply-to-return drop, the current room
+temperature and the configured radiator exponent. The card displays this
+estimate. Actual output depends on the water temperatures and flow through
+each radiator.
+
+If confirmed capacity falls short, the boiler waits. With the default settings,
+a calling room qualifies for a solo run when it has waited 30 minutes or falls
+more than 1°C below target. The temperature condition applies immediately,
+including while a helper is opening. VTherm waits for the selected caller to
+report fully open and the other rooms to report closed before heating. The
+central demand sensors must still be available. That single-room run can then
+proceed below both the capacity minimum and the usual active-device or power
+thresholds. A new combination with enough capacity can take over once its valves
+are confirmed.
+
+When VTherm sends OFF successfully, pump overrun keeps a radiator available
+for circulation for the configured interval. This also applies to full-open
+pulses with the capacity check disabled. The held valve provides a flow path
+while the boiler's own pump runs. It cannot authorize another heat call. The
+usual parking or valve handoff can continue after the interval.
+
+In the diagnostics card, **Estimated open radiator capacity** compares the
+selected, confirmed-open watts with the boiler minimum. **Planned radiator
+capacity** includes selected valves still travelling. Expand a room to see its
+full-open estimate, helper ceiling and waiting time when available. A solo
+override shows whether time or temperature qualified the room. **Pump flow
+path** identifies the radiator held for circulation after shutdown.
+
+### Full-open pulse behavior
+
 Every coordinated pulse uses **Maximum flow**, including a pulse for a single
 room just below its lower limit. A cooling room still within its band can join
 another room's run early if it has room to absorb heat below its upper limit.
@@ -161,7 +226,7 @@ return to ordinary coordinated flow.
 
 On the central boiler binary sensor, inspect `central_boiler_manager.dynamic_flow.pulse`.
 `phase` changes from `coast` to `opening` when a room joins. Compare
-`requested_valves` (rooms calling for pulse heat) with `reported_opening` (0 to 1)
+`requested_valves` (rooms selected for pulse heat, including capacity helpers) with `reported_opening` (0 to 1)
 to check valve travel. `parked_valve` identifies the room held open between heat
 calls. In that room the card shows **Holding open** and a 0% pulse request while
 the thermostat valve command can remain at 100%. On a handoff, `closing_parked_valve`

@@ -208,6 +208,11 @@ class PulseScheduler:
         reserve = max(self._residual.get(zone.key, min(0.1, band_reserve)), min(trend, band_reserve))
         return zone.target + self.overshoot - reserve
 
+    def expected_helper_rise(self, zone):
+        """Predict residual rise independently of the ordinary pulse comfort band."""
+        slope = self._slope(zone) if zone.key in self._rooms else (zone.slope_per_hour or 0) / 3600
+        return max(self._residual.get(zone.key, 0.1), max(0, slope) * 120 * (1 - zone.demand))
+
     def _at_peak(self, zone, margin=0.0):
         return zone.current + margin >= self._cutoff_temperature(zone) - 1e-6
 
@@ -315,11 +320,17 @@ class PulseScheduler:
             return "trend_unavailable"
         return "not_cooling"
 
-    def update(self, now, zones, water=None, burner=None, boiler_on=False, outdoor=None, *, shared_heat_call=False):
+    def update(self, now, zones, water=None, burner=None, boiler_on=False, outdoor=None, *,
+               shared_heat_call=False, allow_companions=True, deferred_openings=(), assisting=()):
         """A confirmed independent heat call can also admit eligible cooling companions."""
         self.opening_timeouts.clear()
         zones = {z.key: z for z in zones if _number(z.current) and _number(z.target)
                  and _number(z.demand) and 0 <= z.demand <= 1}
+        # A helper receiving burner heat cannot teach a passive coast peak.
+        if boiler_on:
+            for key in set(assisting) & self._rooms.keys() & zones.keys():
+                if zones[key].open_confirmed:
+                    self._rooms[key].coast = None
         self._observe(now, zones)
         if not self._members and not (self._shared_heat_call and shared_heat_call):
             self._finished.clear()
@@ -334,6 +345,10 @@ class PulseScheduler:
                 continue
             zone = zones[key]
             room = self._rooms[key]
+            if key in deferred_openings:
+                # Another radiator owns a single-room override. No opening
+                # command was issued here, so its travel timer cannot expire.
+                self._opening_since[key] = now
             if zone.open_confirmed:
                 self._opening_since[key] = now
                 if key in self._confirmed and boiler_on and room.pulse_low is not None:
@@ -375,7 +390,7 @@ class PulseScheduler:
             if due or self._members or shared_heat_call:
                 # One ignition can also serve cooling rooms anywhere inside
                 # their band if there is room for a useful burst plus residual rise.
-                companions = {key for key in candidates - self._finished - due
+                companions = {key for key in candidates - self._finished - due if allow_companions
                               if now >= self._rooms[key].retry_after and not self._rooms[key].waiting_for_peak
                               and self._slope(zones[key]) <= COOLING_RATE
                               and not self._at_peak(zones[key], margin=COMPANION_MARGIN)}
@@ -426,7 +441,7 @@ class PulseScheduler:
                 "cutoff_temperature": round(self._cutoff_temperature(zone), 3),
             }
             emitted = 0.0
-            if key in confirmed and boiler_on and _number(water):
+            if (key in confirmed or (key in assisting and zone.open_confirmed)) and boiler_on and _number(water):
                 headroom = max(1, self.maximum - zone.current)
                 emitted = min(1.0, (max(0, water - zone.current) / headroom) ** self.exponent)
             self._previous[key] = (zone.demand, emitted)

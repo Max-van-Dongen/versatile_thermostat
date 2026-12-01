@@ -4,6 +4,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from custom_components.versatile_thermostat.boiler_capacity_settings import (
+    HELPER_ALLOWANCE, HELPER_ENABLED, MINIMUM_CAPACITY, OVERRIDE_DEFICIT, OVERRIDE_WAIT, PUMP_OVERRUN, RADIATOR_RATING,
+)
 from custom_components.versatile_thermostat.boiler_flow import (
     FLOW_ENABLED,
     FLOW_ENTITY,
@@ -17,6 +20,10 @@ from custom_components.versatile_thermostat.boiler_flow import (
 )
 from custom_components.versatile_thermostat.config_flow import VersatileThermostatBaseConfigFlow
 from custom_components.versatile_thermostat.config_schema import STEP_CENTRAL_BOILER_SCHEMA
+from custom_components.versatile_thermostat.const import (
+    CONF_CLOSING_DEGREE_LIST, CONF_OPENING_DEGREE_LIST, CONF_THERMOSTAT_CLIMATE, CONF_THERMOSTAT_TYPE,
+    CONF_THERMOSTAT_VALVE, CONF_UNDERLYING_LIST, CONF_USED_BY_CENTRAL_BOILER,
+)
 
 
 def test_existing_entries_keep_continuous_flow():
@@ -25,6 +32,51 @@ def test_existing_entries_keep_continuous_flow():
     assert settings.pulse_flame_sensor is None
     assert settings.pulse_gas_rate_sensor is None
     assert (settings.pulse_overshoot, settings.pulse_undershoot) == (0.2, 0.1)
+    assert (settings.minimum_capacity_w, settings.override_wait_min, settings.override_deficit_c,
+            settings.pump_overrun_sec) == (0, 30, 1, 60)
+
+
+def test_capacity_form_converts_inputs_to_coordinator_settings():
+    settings = FlowSettings.from_entry(STEP_CENTRAL_BOILER_SCHEMA({
+        MINIMUM_CAPACITY: "7000", OVERRIDE_WAIT: "45", OVERRIDE_DEFICIT: "0.8", PUMP_OVERRUN: "90",
+    }))
+    assert (settings.minimum_capacity_w, settings.override_wait_min, settings.override_deficit_c,
+            settings.pump_overrun_sec) == (7000, 45, 0.8, 90)
+
+
+@pytest.mark.parametrize("key", [MINIMUM_CAPACITY, OVERRIDE_WAIT, OVERRIDE_DEFICIT, PUMP_OVERRUN])
+@pytest.mark.parametrize("invalid", [-1, float("inf"), float("nan")])
+def test_invalid_capacity_settings_rejected(key, invalid):
+    with pytest.raises(ValueError):
+        FlowSettings.from_entry({key: invalid})
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("uses_boiler", [True, False])
+async def test_radiator_configuration_only_for_participating_valves(hass, direct, uses_boiler):
+    flow = VersatileThermostatBaseConfigFlow({
+        CONF_THERMOSTAT_TYPE: CONF_THERMOSTAT_VALVE if direct else CONF_THERMOSTAT_CLIMATE,
+        CONF_USED_BY_CENTRAL_BOILER: uses_boiler,
+    })
+    flow.hass = hass
+    with patch.object(flow, "generic_step", new_callable=AsyncMock) as form:
+        if direct:
+            await flow.async_step_type()
+        else:
+            await flow.async_step_valve_regulation()
+        schema = form.await_args.args[1]
+    fields = {RADIATOR_RATING, HELPER_ENABLED, HELPER_ALLOWANCE}
+    if not uses_boiler:
+        assert fields.isdisjoint(schema.schema)
+        return
+    valves = ({CONF_UNDERLYING_LIST: ["number.rad"]} if direct else {
+        CONF_OPENING_DEGREE_LIST: ["number.opening"], CONF_CLOSING_DEGREE_LIST: ["number.closing"],
+    })
+    defaults = schema(valves)
+    assert (defaults[RADIATOR_RATING], defaults[HELPER_ENABLED], defaults[HELPER_ALLOWANCE]) == (0, False, 1)
+    submitted = schema({**valves, RADIATOR_RATING: 3200, HELPER_ENABLED: True, HELPER_ALLOWANCE: 0.7})
+    flow.merge_user_input(schema, submitted)
+    assert (flow._infos[RADIATOR_RATING], flow._infos[HELPER_ENABLED], flow._infos[HELPER_ALLOWANCE]) == (3200, True, 0.7)
 
 
 @pytest.mark.parametrize("key", [PULSE_OVERSHOOT, PULSE_UNDERSHOOT])

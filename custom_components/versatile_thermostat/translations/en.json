@@ -121,7 +121,10 @@
                     "on_command_text": "Turn on command customization",
                     "vswitch_on_command": "Optional turn on commands",
                     "off_command_text": "Turn off command customization",
-                    "vswitch_off_command": "Optional turn off commands"
+                    "vswitch_off_command": "Optional turn off commands",
+                    "radiator_capacity_dt50_w": "Radiator output at 75/65/20°C",
+                    "boiler_capacity_helper_enabled": "Allow this room to help another room heat",
+                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target"
                 },
                 "data_description": {
                     "underlying_entity_ids": "The device(s) to be controlled - 1 is required",
@@ -139,7 +142,10 @@
                     "auto_regulation_use_device_temp": "Use the eventual internal temperature sensor of the underlying to speedup the self-regulation (not needed in most cases)",
                     "inverse_switch_command": "For switch with pilot wire and diode you may need to inverse the command",
                     "auto_fan_mode": "Automatically activate fan when huge heating/cooling is necessary",
-                    "on_command_text": "For underlying of type `select` or `climate` you have to customize the commands."
+                    "on_command_text": "For underlying of type `select` or `climate` you have to customize the commands.",
+                    "radiator_capacity_dt50_w": "Enter the rated thermal output in watts at 75°C supply, 65°C return and 20°C room temperature (ΔT50). If this thermostat opens several radiators together, enter their combined rating. Zero contributes no capacity.",
+                    "boiler_capacity_helper_enabled": "The coordinator may open this radiator to help another calling room reach the minimum boiler output.",
+                    "boiler_capacity_helper_allowance_c": "While helping, use the room target plus this allowance as the upper temperature limit. This allowance is independent of the normal pulse comfort band."
                 }
             },
             "tpi": {
@@ -287,7 +293,11 @@
                     "boiler_pulse_overshoot": "Allowed rise above the room target (°C)",
                     "boiler_pulse_undershoot": "Allowed drop below the room target (°C)",
                     "boiler_pulse_flame_sensor": "Space-heating burner flame (optional binary sensor)",
-                    "boiler_pulse_gas_rate_sensor": "Space-heating gas flow rate (alternative to flame sensor)"
+                    "boiler_pulse_gas_rate_sensor": "Space-heating gas flow rate (alternative to flame sensor)",
+                    "boiler_minimum_capacity_w": "Minimum boiler output",
+                    "boiler_capacity_override_wait_min": "Maximum wait for radiator capacity",
+                    "boiler_capacity_override_deficit_c": "Room temperature deficit for solo heating",
+                    "boiler_pump_overrun_sec": "Pump overrun after boiler shutdown"
                 },
                 "data_description": {
                     "central_boiler_activation_service": "Command to turn-on the central boiler formatted like entity_id/service_name[/attribut:valeur]",
@@ -296,7 +306,11 @@
                     "keep_alive_boiler_delay_sec": "Delay in seconds to periodically resend the boiler command if keep-alive is enabled. Set to 0 to disable keep-alive.",
                     "boiler_pulse_enabled": "Calling valves open fully and share one maximum-temperature run. Each room coasts independently. Requires measured water temperature and matching SmartPI valve controllers.",
                     "boiler_pulse_flame_sensor": "Select a sensor that is on only while the burner fires for space heating. Leave empty if you have only boiler demand, water temperature, or a combined heating and hot-water flame signal.",
-                    "boiler_pulse_gas_rate_sensor": "Optional. Select a fast gas-flow signal in m³/h or L/min for the space-heating burner alone. It must promptly report zero when off and exclude tap-water draws. Cumulative gas meters and interval averages cannot identify ignition."
+                    "boiler_pulse_gas_rate_sensor": "Optional. Select a fast gas-flow signal in m³/h or L/min for the space-heating burner alone. It must promptly report zero when off and exclude tap-water draws. Cumulative gas meters and interval averages cannot identify ignition.",
+                    "boiler_minimum_capacity_w": "In full-open pulse mode, wait until calling radiators can absorb this much heat at the planned water temperature. Enter 7000 for a boiler with a 7 kW minimum. Zero disables the capacity check.",
+                    "boiler_capacity_override_wait_min": "When capacity remains below the minimum for this many minutes, allow the waiting room to heat alone.",
+                    "boiler_capacity_override_deficit_c": "Allow an under-capacity room to heat alone when it falls more than this far below its target.",
+                    "boiler_pump_overrun_sec": "In full-open pulse mode, retain an open path for the circulation pump for this many seconds after the heating call ends. Zero disables the hold."
                 }
             },
             "valve_regulation": {
@@ -310,7 +324,10 @@
                     "opening_threshold_degree": "Opening threshold degree",
                     "min_opening_degrees": "Min opening degrees",
                     "max_opening_degrees": "Max opening degrees",
-                    "max_closing_degree": "Max closing degree"
+                    "max_closing_degree": "Max closing degree",
+                    "radiator_capacity_dt50_w": "Radiator output at 75/65/20°C",
+                    "boiler_capacity_helper_enabled": "Allow this room to help another room heat",
+                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target"
                 },
                 "data_description": {
                     "offset_calibration_entity_ids": "The list of the 'offset calibration' entities. Set it if your TRV has the entity for better regulation. There should be one per underlying climate entities",
@@ -320,7 +337,10 @@
                     "opening_threshold_degree": "Valve opening value under which the valve should be considered as closed (and then 'max_closing_degree' will apply)",
                     "min_opening_degrees": "Opening degree minimum value for each underlying device when previous threshold is exceeded, comma separated. Default to 0. Example: 20, 25, 30",
                     "max_opening_degrees": "Opening degree maximum value. The valve will never open more than this value",
-                    "max_closing_degree": "Closing degree maximum value. The valve will never be closed above this value. Set it to 100 to fully close the valve"
+                    "max_closing_degree": "Closing degree maximum value. The valve will never be closed above this value. Set it to 100 to fully close the valve",
+                    "radiator_capacity_dt50_w": "Enter the rated thermal output in watts at 75°C supply, 65°C return and 20°C room temperature (ΔT50). If this thermostat opens several radiators together, enter their combined rating. Zero contributes no capacity.",
+                    "boiler_capacity_helper_enabled": "The coordinator may open this radiator to help another calling room reach the minimum boiler output.",
+                    "boiler_capacity_helper_allowance_c": "While helping, use the room target plus this allowance as the upper temperature limit. This allowance is independent of the normal pulse comfort band."
                 }
             },
             "auto_tpi_configuration": {
@@ -556,7 +576,10 @@
                     "on_command_text": "Turn on command customization",
                     "vswitch_on_command": "Optional turn on commands",
                     "off_command_text": "Turn off command customization",
-                    "vswitch_off_command": "Optional turn off commands"
+                    "vswitch_off_command": "Optional turn off commands",
+                    "radiator_capacity_dt50_w": "Radiator output at 75/65/20°C",
+                    "boiler_capacity_helper_enabled": "Allow this room to help another room heat",
+                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target"
                 },
                 "data_description": {
                     "underlying_entity_ids": "The device(s) to be controlled - 1 is required",
@@ -574,7 +597,10 @@
                     "auto_regulation_use_device_temp": "Use the eventual internal temperature sensor of the underlying to speedup the self-regulation (not needed in most cases)",
                     "inverse_switch_command": "For switch with pilot wire and diode you may need to inverse the command",
                     "auto_fan_mode": "Automatically activate fan when huge heating/cooling is necessary",
-                    "on_command_text": "For underlying of type `select` or `climate` you have to customize the commands."
+                    "on_command_text": "For underlying of type `select` or `climate` you have to customize the commands.",
+                    "radiator_capacity_dt50_w": "Enter the rated thermal output in watts at 75°C supply, 65°C return and 20°C room temperature (ΔT50). If this thermostat opens several radiators together, enter their combined rating. Zero contributes no capacity.",
+                    "boiler_capacity_helper_enabled": "The coordinator may open this radiator to help another calling room reach the minimum boiler output.",
+                    "boiler_capacity_helper_allowance_c": "While helping, use the room target plus this allowance as the upper temperature limit. This allowance is independent of the normal pulse comfort band."
                 }
             },
             "tpi": {
@@ -724,7 +750,11 @@
                     "boiler_pulse_overshoot": "Allowed rise above the room target (°C)",
                     "boiler_pulse_undershoot": "Allowed drop below the room target (°C)",
                     "boiler_pulse_flame_sensor": "Space-heating burner flame (optional binary sensor)",
-                    "boiler_pulse_gas_rate_sensor": "Space-heating gas flow rate (alternative to flame sensor)"
+                    "boiler_pulse_gas_rate_sensor": "Space-heating gas flow rate (alternative to flame sensor)",
+                    "boiler_minimum_capacity_w": "Minimum boiler output",
+                    "boiler_capacity_override_wait_min": "Maximum wait for radiator capacity",
+                    "boiler_capacity_override_deficit_c": "Room temperature deficit for solo heating",
+                    "boiler_pump_overrun_sec": "Pump overrun after boiler shutdown"
                 },
                 "data_description": {
                     "central_boiler_activation_service": "Command to turn-on the central boiler formatted like entity_id/service_name[/attribut:valeur]",
@@ -733,7 +763,11 @@
                     "keep_alive_boiler_delay_sec": "Delay in seconds to periodically resend the boiler command if keep-alive is enabled. Set to 0 to disable keep-alive.",
                     "boiler_pulse_enabled": "Calling valves open fully and share one maximum-temperature run. Each room coasts independently. Requires measured water temperature and matching SmartPI valve controllers.",
                     "boiler_pulse_flame_sensor": "Select a sensor that is on only while the burner fires for space heating. Leave empty if you have only boiler demand, water temperature, or a combined heating and hot-water flame signal.",
-                    "boiler_pulse_gas_rate_sensor": "Optional. Select a fast gas-flow signal in m³/h or L/min for the space-heating burner alone. It must promptly report zero when off and exclude tap-water draws. Cumulative gas meters and interval averages cannot identify ignition."
+                    "boiler_pulse_gas_rate_sensor": "Optional. Select a fast gas-flow signal in m³/h or L/min for the space-heating burner alone. It must promptly report zero when off and exclude tap-water draws. Cumulative gas meters and interval averages cannot identify ignition.",
+                    "boiler_minimum_capacity_w": "In full-open pulse mode, wait until calling radiators can absorb this much heat at the planned water temperature. Enter 7000 for a boiler with a 7 kW minimum. Zero disables the capacity check.",
+                    "boiler_capacity_override_wait_min": "When capacity remains below the minimum for this many minutes, allow the waiting room to heat alone.",
+                    "boiler_capacity_override_deficit_c": "Allow an under-capacity room to heat alone when it falls more than this far below its target.",
+                    "boiler_pump_overrun_sec": "In full-open pulse mode, retain an open path for the circulation pump for this many seconds after the heating call ends. Zero disables the hold."
                 }
             },
             "valve_regulation": {
@@ -747,7 +781,10 @@
                     "opening_threshold_degree": "Opening threshold degree",
                     "min_opening_degrees": "Min opening degrees",
                     "max_opening_degrees": "Max opening degrees",
-                    "max_closing_degree": "Max closing degree"
+                    "max_closing_degree": "Max closing degree",
+                    "radiator_capacity_dt50_w": "Radiator output at 75/65/20°C",
+                    "boiler_capacity_helper_enabled": "Allow this room to help another room heat",
+                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target"
                 },
                 "data_description": {
                     "offset_calibration_entity_ids": "The list of the 'offset calibration' entities. Set it if your TRV has the entity for better regulation. There should be one per underlying climate entities",
@@ -757,7 +794,10 @@
                     "opening_threshold_degree": "Valve opening value under which the valve should be considered as closed (and then 'max_closing_degree' will apply)",
                     "min_opening_degrees": "Opening degree minimum value for each underlying device when previous threshold is exceeded, comma separated. Default to 0. Example: 20, 25, 30",
                     "max_opening_degrees": "Opening degree maximum value. The valve will never open more than this value",
-                    "max_closing_degree": "Closing degree maximum value. The valve will never be closed above this value. Set it to 100 to fully close the valve"
+                    "max_closing_degree": "Closing degree maximum value. The valve will never be closed above this value. Set it to 100 to fully close the valve",
+                    "radiator_capacity_dt50_w": "Enter the rated thermal output in watts at 75°C supply, 65°C return and 20°C room temperature (ΔT50). If this thermostat opens several radiators together, enter their combined rating. Zero contributes no capacity.",
+                    "boiler_capacity_helper_enabled": "The coordinator may open this radiator to help another calling room reach the minimum boiler output.",
+                    "boiler_capacity_helper_allowance_c": "While helping, use the room target plus this allowance as the upper temperature limit. This allowance is independent of the normal pulse comfort band."
                 }
             },
             "sync_device_internal_temp": {

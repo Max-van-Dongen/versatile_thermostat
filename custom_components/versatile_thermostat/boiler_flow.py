@@ -7,6 +7,11 @@ units. Valve positions must never be substituted for these heat units.
 from dataclasses import dataclass
 from math import isfinite
 
+from .boiler_capacity_settings import (
+    DEFAULT_OVERRIDE_DEFICIT, DEFAULT_OVERRIDE_WAIT, DEFAULT_PUMP_OVERRUN,
+    MINIMUM_CAPACITY, OVERRIDE_DEFICIT, OVERRIDE_WAIT, PUMP_OVERRUN,
+)
+
 FLOW_ENABLED = "boiler_flow_enabled"
 FLOW_ENTITY = "boiler_flow_entity"
 FLOW_SENSOR = "boiler_flow_sensor"
@@ -25,7 +30,7 @@ PULSE_UNDERSHOOT = "boiler_pulse_undershoot"
 FLOW_KEYS = (
     FLOW_ENABLED, FLOW_ENTITY, FLOW_SENSOR, FLOW_MIN, FLOW_MAX, FLOW_REFERENCE,
     FLOW_OPENING, FLOW_EXPONENT, FLOW_SETTLE, PULSE_ENABLED, PULSE_FLAME, PULSE_GAS_RATE,
-    PULSE_OVERSHOOT, PULSE_UNDERSHOOT,
+    PULSE_OVERSHOOT, PULSE_UNDERSHOOT, MINIMUM_CAPACITY, OVERRIDE_WAIT, OVERRIDE_DEFICIT, PUMP_OVERRUN,
 )
 
 
@@ -53,6 +58,10 @@ class FlowSettings:
     pulse_overshoot: float = 0.2
     pulse_undershoot: float = 0.1
     pulse_gas_rate_sensor: str | None = None
+    minimum_capacity_w: float = 0.0
+    override_wait_min: float = DEFAULT_OVERRIDE_WAIT
+    override_deficit_c: float = DEFAULT_OVERRIDE_DEFICIT
+    pump_overrun_sec: float = DEFAULT_PUMP_OVERRUN
 
     def __post_init__(self):
         values = (self.minimum, self.maximum, self.reference, self.opening, self.exponent, self.settle_seconds)
@@ -70,6 +79,9 @@ class FlowSettings:
             raise ValueError("Settling time must be 60..3600 seconds")
         if not (0.1 <= self.pulse_overshoot <= 1 and 0.1 <= self.pulse_undershoot <= 1):
             raise ValueError("Pulse temperature limits must be 0.1..1 Celsius")
+        for value in (self.minimum_capacity_w, self.override_wait_min, self.override_deficit_c, self.pump_overrun_sec):
+            if not isfinite(value) or value < 0:
+                raise ValueError("Boiler capacity, comfort override and pump overrun settings must be finite and nonnegative")
 
     @classmethod
     def from_entry(cls, data):
@@ -85,6 +97,10 @@ class FlowSettings:
             pulse_gas_rate_sensor=data.get(PULSE_GAS_RATE),
             pulse_overshoot=float(data.get(PULSE_OVERSHOOT, 0.2)),
             pulse_undershoot=float(data.get(PULSE_UNDERSHOOT, 0.1)),
+            minimum_capacity_w=float(data.get(MINIMUM_CAPACITY, 0)),
+            override_wait_min=float(data.get(OVERRIDE_WAIT, DEFAULT_OVERRIDE_WAIT)),
+            override_deficit_c=float(data.get(OVERRIDE_DEFICIT, DEFAULT_OVERRIDE_DEFICIT)),
+            pump_overrun_sec=float(data.get(PUMP_OVERRUN, DEFAULT_PUMP_OVERRUN)),
         )
 
 
