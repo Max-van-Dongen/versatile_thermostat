@@ -32,6 +32,7 @@ class PulseZone:
     observed_at: float | None = None
     slope_per_hour: float | None = None
     parkable: bool = False  # the retained command and last known endpoints still agree
+    passive_only: bool = False  # SmartPI has ended local heating, but still permits circulation
 
 
 @dataclass(frozen=True)
@@ -97,8 +98,8 @@ class PulseScheduler:
         self._residual = {}
         self.reset()
 
-    def reset(self):
-        """Discard physical observations and live commands on reload or a clock gap."""
+    def reset(self, *, parked_valve=None):
+        """Discard heat history and requests, optionally retaining a known idle valve."""
         self._rooms = {}
         self._members = set()
         self._admission_reasons = {}
@@ -111,7 +112,7 @@ class PulseScheduler:
         self._previous = {}
         self._last = None
         self._confirmed = set()
-        self._parked_valve = None
+        self.parked_valve = parked_valve
         self._shared_heat_call = False
         self._saw_flame = False
         self._flame_off_at = None
@@ -124,7 +125,9 @@ class PulseScheduler:
     def _observe(self, now, zones):
         elapsed = 0 if self._last is None else now - self._last
         if elapsed < 0 or elapsed > MAX_SAMPLE_GAP:
-            self.reset()
+            # A late control tick invalidates heat history. The physical park
+            # is separately checked against this tick's room and valve inputs.
+            self.reset(parked_valve=self.parked_valve if elapsed > 0 else None)
             elapsed = 0
         for key in self._rooms.keys() - zones.keys():
             del self._rooms[key]
@@ -353,8 +356,8 @@ class PulseScheduler:
                 self._opening_since[key] = now
                 if key in self._confirmed and boiler_on and room.pulse_low is not None:
                     self._heated.add(key)
-            if self._should_close(zone):
-                if zone.open_confirmed and (key in self._heated or (boiler_on and key in self._confirmed)):
+            if zone.passive_only or self._should_close(zone):
+                if (zone.open_confirmed or zone.parkable) and (key in self._heated or (boiler_on and key in self._confirmed)):
                     finished_open.add(key)
                 self._finished.add(key)
                 self._release(key, now, zone, at_cutoff=True)
@@ -378,7 +381,7 @@ class PulseScheduler:
 
         # Keep observing closed rooms even during burner rest. Any warmer
         # reading breaks a pending two-minute run at the lower limit.
-        candidates = zones.keys() - self._members
+        candidates = {key for key, zone in zones.items() if not zone.passive_only} - self._members
         delays = {key: reason for key in candidates if (reason := self._start_delay(now, zones[key]))}
         held = {}
         if now >= self._rest_until:
@@ -410,13 +413,13 @@ class PulseScheduler:
                     self._rooms[key].pulse_low = zones[key].current
                     self._rooms[key].pulse_low_stamp = zones[key].observed_at
         self._recovery.update(key for key in self._members if zones[key].recovery)
-        parked = zones.get(self._parked_valve)
+        parked = zones.get(self.parked_valve)
         if self._members or shared_heat_call:
-            self._parked_valve = None
+            self.parked_valve = None
         elif finished_open:
-            self._parked_valve = min(finished_open)
+            self.parked_valve = min(finished_open)
         elif parked is None or not (parked.open_confirmed or parked.parkable):
-            self._parked_valve = None
+            self.parked_valve = None
         confirmed = {key for key in self._members if zones[key].open_confirmed}
         self._confirmed = confirmed
         if confirmed:
@@ -447,7 +450,7 @@ class PulseScheduler:
             self._previous[key] = (zone.demand, emitted)
         return PulseDecision(phase, frozenset(self._members), bool(confirmed),
                              self.maximum if confirmed else 0.0, reason, frozenset(self._recovery),
-                             self._parked_valve)
+                             self.parked_valve)
 
     def _settings(self):
         return [self.minimum, self.maximum, self.overshoot, self.undershoot, self.exponent]

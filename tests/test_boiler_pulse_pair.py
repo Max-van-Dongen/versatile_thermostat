@@ -334,10 +334,12 @@ async def test_parked_bedroom_reconfirms_stale_report_only_when_heat_is_due(hass
     assert manager.is_on and commands(calls)[-1] == 75
 
 
-@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(("native", "water_available"), [(False, True), (True, True), (True, False)])
 @pytest.mark.freeze_time("2026-11-29 22:00:00")
-async def test_new_caller_waits_for_all_parked_valve_endpoints_to_close(hass, parked_bedroom, monkeypatch, native):
+async def test_new_caller_waits_for_all_parked_valve_endpoints_to_close(hass, parked_bedroom, monkeypatch, native, water_available):
     manager, bedroom, kitchen, calls, timer = parked_bedroom
+    if not water_available:
+        hass.states.async_set("sensor.water", "unavailable", {"unit_of_measurement": UnitOfTemperature.CELSIUS})
     kitchen.current_temperature = 18
     kitchen.last_temperature_measure = dt_util.utcnow()
     if native:
@@ -364,15 +366,19 @@ async def test_new_caller_waits_for_all_parked_valve_endpoints_to_close(hass, pa
     assert set(commands(calls)) <= {0}
     bedroom.reported_positions = (0, 0)
     await manager.calculate_central_boiler_state(None)
+    if not water_available:
+        # Native fallback resumes once the final coordinated command is released.
+        await hass.async_block_till_done()
+        await manager.calculate_central_boiler_state(None)
     assert timer.call_count == 2
     await timer.call_args.args[2](None)
     assert manager.is_on and commands(calls)[-1] == 75
 
 
 @pytest.mark.freeze_time("2026-11-29 22:00:00")
-async def test_parked_valve_releases_on_sensor_fallback_without_firing(hass, parked_bedroom):
+async def test_parked_valve_releases_on_safety_fallback_without_firing(hass, parked_bedroom):
     manager, bedroom, _, calls, timer = parked_bedroom
-    hass.states.async_set("sensor.water", "unavailable", {"unit_of_measurement": UnitOfTemperature.CELSIUS})
+    bedroom._safety_state = True
     await manager._keep_alive_boiler(None)
     await hass.async_block_till_done()
     await manager._keep_alive_boiler(None)

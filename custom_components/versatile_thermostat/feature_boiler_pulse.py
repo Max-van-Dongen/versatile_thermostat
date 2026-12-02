@@ -29,8 +29,8 @@ class PulseRuntime:
         self.capacity = BoilerCapacityControl(settings) if settings.minimum_capacity_w > 0 else None
         self.pump_overrun = PumpOverrun(settings.pump_overrun_sec)
         self._overrun_valve = None
+        self._last_open_caller = None
         self._last_water = settings.reference
-        self._helper_only = set()
         self._circulation_only = set()
         self._passive_helper_limits = {}
         self.reason = "starting"
@@ -58,7 +58,6 @@ class PulseRuntime:
         outdoor = None
         self.excluded_zones = {}
         self.native_zones = {}
-        self._helper_only.clear()
         self._circulation_only.clear()
         for zone in zones:
             self.blocking_zone = zone.entity_id
@@ -111,18 +110,19 @@ class PulseRuntime:
             recovery = (deficit >= max(0.6, undershoot + 0.4)
                         or (deficit > 0 and request.get("pulse_eligible") is not True
                             and request.get("recovery_eligible") is True))
-            if (request.get("pulse_eligible") is not True
-                    and not (recovery and request.get("recovery_eligible") is True)):
+            passive_only = (request.get("pulse_eligible") is not True
+                            and not (recovery and request.get("recovery_eligible") is True))
+            if passive_only:
                 config = getattr(zone, "entry_infos", None) or {}
-                if (self.capacity and config.get(HELPER_ENABLED) is True
-                        and request.get("capacity_helper_eligible") is True):
-                    self._helper_only.add(zone.entity_id)
-                elif (request.get("capacity_helper_eligible") is True and self.openings.get(zone.entity_id) == 1
-                      and (self.boiler_on or self.pump_overrun.diagnostics(self.observed_at)["active"])):
-                    self._circulation_only.add(zone.entity_id)
-                else:
+                helper = self.capacity and config.get(HELPER_ENABLED) is True
+                retained = (zone.entity_id in (self.scheduler.parked_valve, self._closing_parked_valve)
+                            or (self.openings.get(zone.entity_id) == 1 and
+                                (self.boiler_on or self.pump_overrun.diagnostics(self.observed_at)["active"])))
+                if request.get("capacity_helper_eligible") is not True or not (helper or retained):
                     self.native_zones[zone.entity_id] = "normal_control_required"
                     continue
+                if not helper:
+                    self._circulation_only.add(zone.entity_id)
             key = zone.entity_id
             position = finite(getattr(zone, "boiler_pulse_valve_feedback", None))
             if key in self._stuck:
@@ -152,7 +152,7 @@ class PulseRuntime:
             slope = finite(window.slope_for_measurement(observed)) if window is not None and age <= 300 else None
             inputs.append(PulseZone(key=key, current=room, target=target, demand=demand, open_confirmed=confirmed,
                                     recovery=recovery, observed_at=observed.timestamp(), slope_per_hour=slope,
-                                    parkable=confirmed or retained_open))
+                                    parkable=confirmed or retained_open, passive_only=passive_only))
             if outdoor is None:
                 outdoor = finite(getattr(zone, "current_outdoor_temperature", None))
         self.blocking_zone = None
@@ -185,13 +185,13 @@ class PulseRuntime:
             task.cancel()
         self._pending.clear()
         self._published.clear()
+        self._last_open_caller = None
         self._retain_circulation_on_reload(self)
         self.feedback.clear()
         self.blocking_zone = None
         self.excluded_zones.clear()
         self.native_zones.clear()
         self._stuck.clear()
-        self.scheduler.reset()
         self.decision = None
         self._awaiting_handover = False
         self._reconfirm_openings.clear()
@@ -205,14 +205,18 @@ class PulseRuntime:
         previous.pump_overrun.duration = self.flow.settings.pump_overrun_sec
         self.pump_overrun = previous.pump_overrun
         self._retain_circulation_on_reload(previous)
-        if self._overrun_valve:
+        if self.openings:
             self.observed_at = previous.observed_at
             self._last_water = previous._last_water
 
     def _retain_circulation_on_reload(self, previous):
         path = self.pump_overrun.circulation_path(time.monotonic())
-        self._overrun_valve = path if previous.openings.get(path) == 1 else None
-        self.openings = {path: 1.0} if self._overrun_valve else {}
+        parked = previous.scheduler.parked_valve
+        if previous.openings.get(parked) != 1:
+            parked = None
+        self.scheduler.reset(parked_valve=parked)
+        self._overrun_valve = path if path != parked and previous.openings.get(path) == 1 else None
+        self.openings = {key: 1.0 for key in (parked, self._overrun_valve) if key is not None}
         self._passive_helper_limits = {
             key: limit for key, limit in previous._passive_helper_limits.items() if key in self.openings
         }
@@ -220,10 +224,21 @@ class PulseRuntime:
     def _set_openings(self, zones, openings):
         previous = self._published
         self.openings = openings
+        # A local room update can see SmartPI's comfort cutoff before the
+        # central manager sees it. Designate one proven caller, using the
+        # scheduler's parking tie-break if several finish in the same tick.
+        self._last_open_caller = None
+        if self.boiler_on and self.decision and self.decision.call_for_heat:
+            callers = self.decision.valves
+            if self.capacity and self.capacity.decision:
+                callers = callers & self.capacity.decision.callers
+            confirmed = {zone.entity_id for zone in zones if zone.entity_id in callers
+                         and full_open(zone, getattr(zone, "boiler_pulse_valve_feedback", None))}
+            self._last_open_caller = min(confirmed, default=None)
         # Wake the controller when a delivered-heat input changes. The
         # half-degree step avoids running a room cycle for sensor noise.
         self._published = {
-            key: (opening, self._passive(key), key == self._overrun_valve,
+            key: (opening, self._passive(key), key == self._overrun_valve, key == self._last_open_caller,
                   bool(self.decision and key in self.decision.recovery_zones),
                   self.feedback.get(key), self.boiler_on, round(self._last_water * 2), self._helper_limit(key))
             for key, opening in openings.items()
@@ -277,30 +292,40 @@ class PulseRuntime:
             bypass = "central_demand_unavailable"
         if self.water is None or bypass:
             self._reconfirm_openings.clear()
-            self._closing_parked_valve = None
             self.reason = "water_unavailable" if self.water is None else bypass
             if self.openings:
                 self._awaiting_handover = True
-            self.scheduler.reset()
+            # A quiet, cold boiler can stop reporting water temperature. A
+            # known idle valve can remain parked while burner control waits.
+            parked = None
+            if not bypass:
+                parked = next((room.key for room in inputs if room.key == self.scheduler.parked_valve
+                               and room.parkable), None)
+            if parked and raw_demand and self._native_loads(zones, all_rooms=True):
+                self._closing_parked_valve, parked = parked, None
+            self._check_parked_closure(zones)
+            self.scheduler.reset(parked_valve=parked)
             primary = self.capacity.decision.callers if self.capacity and self.capacity.decision else set()
             if self.capacity:
                 self.capacity.invalidate(zones if raw_demand is not None else [], now_wall)
             self.decision = None
             held = self._fallback_overrun(now, now_wall, zones, primary)
-            self._set_openings(zones, {held: 1.0} if held else {})
+            openings = {self._closing_parked_valve: 0.0} if self._closing_parked_valve else {}
+            openings.update({key: 1.0 for key in (parked, held) if key is not None})
+            self._set_openings(zones, openings)
             if self._awaiting_handover:
                 # The raw active-device count can still reflect the last
                 # forced-open valve until its ordinary control cycle returns.
                 if self._pending:
                     return False
                 self._awaiting_handover = False
-            return bool(raw_demand and not self.capacity and not held
+            return bool(raw_demand and not self.capacity and not (held or parked or self._closing_parked_valve)
                         and self._native_loads(zones, all_rooms=True))
 
         self._awaiting_handover = False
         native = self._native_loads(zones)
         native_heat_call = raw_demand and bool(native)
-        parked_before = self.decision.parked_valve if self.decision else None
+        parked_before = self.decision.parked_valve if self.decision else self.scheduler.parked_valve
         previous = self.capacity.decision if self.capacity else None
         deferred = set(previous.callers - previous.valves) if previous else set()
         if previous:
@@ -309,7 +334,7 @@ class PulseRuntime:
             deferred.update(item.key for item in inputs if item.key in previous.valves and item.parkable
                             and not item.open_confirmed and item.key not in self._reconfirmed_at)
         self.decision = self.scheduler.update(
-            now=now, zones=[room for room in inputs if room.key not in self._helper_only | self._circulation_only],
+            now=now, zones=inputs,
             water=self.water, burner=self._burner(),
             boiler_on=boiler_on is True, outdoor=outdoor, shared_heat_call=native_heat_call,
             allow_companions=self.capacity is None, deferred_openings=deferred,
@@ -339,16 +364,7 @@ class PulseRuntime:
         self._reconfirm_stale_openings(now, zones, parked_before)
         if parked_before and parked_before != self.decision.parked_valve:
             self._closing_parked_valve = parked_before
-        closing = self._closing_parked_valve
-        if closing is not None:
-            # A former parked valve can still be open as the new caller
-            # confirms travel. Wait for every endpoint in the old room to
-            # close, unless it now needs heat or has left pulse control.
-            if (closing not in self.feedback or closing in self.decision.valves
-                    or any(zone.entity_id == closing and zone.valve_open_percent == 0
-                           and getattr(zone, "boiler_pulse_valves_report_closed", False) is True
-                           for zone in zones)):
-                self._closing_parked_valve = None
+        self._check_parked_closure(zones, self.decision.valves)
         if self.scheduler.opening_timeouts:
             for zone in zones:
                 key = zone.entity_id
@@ -380,6 +396,14 @@ class PulseRuntime:
             openings[self._overrun_valve] = 1.0
         self._set_openings(zones, openings)
         return self.demand_permitted(raw_demand)
+
+    def _check_parked_closure(self, zones, requested=()):
+        """A transfer waits for closure unless the old room rejoins or leaves control."""
+        closing = self._closing_parked_valve
+        if closing is not None and (closing not in self.feedback or closing in requested
+                or any(zone.entity_id == closing and zone.valve_open_percent == 0
+                       and getattr(zone, "boiler_pulse_valves_report_closed", False) is True for zone in zones)):
+            self._closing_parked_valve = None
 
     def demand_permitted(self, raw_demand):
         """Only an isolated single-room rescue can supersede ordinary demand thresholds."""
@@ -456,7 +480,8 @@ class PulseRuntime:
         if self.capacity:
             return self.capacity.permits(zones)
         if self.decision is None:
-            return not self._awaiting_handover and bool(self._native_loads(zones, all_rooms=True))
+            return (self.scheduler.parked_valve is None and not self._awaiting_handover
+                    and bool(self._native_loads(zones, all_rooms=True)))
         if not self.decision.call_for_heat:
             return bool(self._native_loads(zones))
         return any(
@@ -471,10 +496,16 @@ class PulseRuntime:
         return self._passive_helper_limits.get(key) if selected and key in selected.helpers else None
 
     def _passive(self, key):
-        return key == self._overrun_valve or (self.decision is not None and key == self.decision.parked_valve)
+        parked = self.decision.parked_valve if self.decision else self.scheduler.parked_valve
+        return key == self._overrun_valve or key == parked
 
     def context_for(self, zone, context):
         key = zone.entity_id
+        if (key in self.openings and (self._passive(key) or key == self._last_open_caller)
+                and not available_room(zone, time.time())):
+            # A local update can observe a window, inhibition or mode change
+            # before the coordinator has released its previous opening.
+            return {**context, "boiler_active": False, "learning_allowed": False} if context else None
         if self.capacity:
             delivered = bool(self.decision and self.decision.call_for_heat and key in self.decision.valves
                              and full_open(zone, getattr(zone, "boiler_pulse_valve_feedback", None)))
@@ -490,11 +521,12 @@ class PulseRuntime:
             **(context or {}), "version": 1, "observed_at": self.observed_at,
             "pulse_opening": self.openings[zone.entity_id],
             "pulse_parked": self._passive(zone.entity_id),
+            "pulse_last_open": key == self._last_open_caller,
             "pulse_overrun": key == self._overrun_valve,
             "pulse_recovery": self.decision is not None and zone.entity_id in self.decision.recovery_zones,
             "pulse_helper_limit": (self._passive_helper_limits.get(key) if key == self._overrun_valve
                                    else self._helper_limit(key)),
-            "pulse_valve_feedback": self.feedback.get(zone.entity_id),
+            "pulse_valve_feedback": finite(getattr(zone, "boiler_pulse_valve_feedback", None)),
             # Passive pump circulation delivers no burner heat. The last valid
             # water input allows SmartPI to honor it if a measurement disappears.
             "flow_temperature": self._last_water, "learning_allowed": False,
@@ -519,7 +551,7 @@ class PulseRuntime:
             "excluded_zones": dict(self.excluded_zones),
             "native_zones": dict(self.native_zones),
             "requested_valves": sorted(self.decision.valves) if self.decision else [],
-            "parked_valve": self.decision.parked_valve if self.decision else None,
+            "parked_valve": self.decision.parked_valve if self.decision else self.scheduler.parked_valve,
             "closing_parked_valve": self._closing_parked_valve,
             "pump_overrun": self.pump_overrun.diagnostics(time.monotonic()),
             **({"capacity": {**self.capacity.decision.diagnostics, "closing_helpers": sorted(self.capacity.closing_helpers)}}

@@ -126,7 +126,7 @@ authorize heat on its own in this mode.
 
 To run a 7 kW minimum-output boiler with full-open pulses:
 
-1. Install **VTherm 10.6.6.post17** and **SmartPI 0.6.6.post4**, or later
+1. Install **VTherm 10.6.6.post18** and **SmartPI 0.6.6.post5**, or later
    compatible versions of both forks, and restart Home Assistant. The
    paired SmartPI controller understands the separate helper limit above a
    room's usual control band.
@@ -175,8 +175,10 @@ are confirmed.
 When VTherm sends OFF successfully, pump overrun keeps a radiator available
 for circulation for the configured interval. This also applies to full-open
 pulses with the capacity check disabled. The held valve provides a flow path
-while the boiler's own pump runs. It cannot authorize another heat call. The
-usual parking or valve handoff can continue after the interval.
+while the boiler's own pump runs. If the office was the last calling room,
+its already-open valve stays at 100% as the boiler turns off, throughout
+overrun and afterward while the system is idle. Expiry of the pump timer
+alone does not move the valve. The parked office requests zero boiler heat.
 
 In the diagnostics card, **Estimated open radiator capacity** compares the
 selected, confirmed-open watts with the boiler minimum. **Planned radiator

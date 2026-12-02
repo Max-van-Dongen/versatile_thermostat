@@ -575,7 +575,7 @@ def test_simultaneous_cutoffs_leave_only_one_previously_heated_radiator_open():
     assert together.parked_valve in {"bed", "kitchen"}
     assert not together.valves and not together.call_for_heat and together.flow_temperature == 0
     assert tick(scheduler, 90, *warm).parked_valve == together.parked_valve
-    assert tick(scheduler, 400, *warm).parked_valve is None
+    assert tick(scheduler, 400, *warm).parked_valve == together.parked_valve
 
 
 @pytest.mark.parametrize(("opened", "on"), [(True, False), (False, True)])

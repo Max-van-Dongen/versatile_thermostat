@@ -159,7 +159,8 @@ async def test_last_radiator_pump_path_survives_smartpi_thermal_cutoff(hass, pul
         freezer.tick(timedelta(seconds=1))
         await manager.calculate_central_boiler_state(None)
         await hass.async_block_till_done()
-        assert bedroom.valve_open_percent < 100
+        assert bedroom.valve_open_percent == 100
+        assert not manager.boiler_flow.pulse.diagnostics["pump_overrun"]["active"]
         assert not manager.is_on and set(commands(calls)) <= {0}
 
 
