@@ -89,6 +89,8 @@ _LOGGER = get_vtherm_logger(__name__)
 class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
     """Representation of a base class for all Versatile Thermostat device."""
 
+    chauffage_wake_until: float | None = None
+
     # breaking change with 2024.12 climate workaround
     _attr_swing_horizontal_modes = []
     _attr_swing_horizontal_mode = ""
@@ -847,6 +849,12 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
                 )
 
             specific_states = old_state.attributes.get("specific_states", {})
+            # A saved temporary wake is not an independent Heat request.
+            # Chauffage applies the current slot when it starts up again.
+            wake_until = specific_states.get("chauffage_wake_until")
+            if isinstance(wake_until, (int, float)) and math.isfinite(wake_until) and wake_until > 0:
+                self._state_manager.requested_state.set_hvac_mode(VThermHvacMode_OFF)
+                self._state_manager.current_state.set_hvac_mode(VThermHvacMode_OFF)
             self._hvac_off_reason = specific_states.get(HVAC_OFF_REASON_NAME, old_state.attributes.get(HVAC_OFF_REASON_NAME, None))
             self._hvac_mode_reason = specific_states.get(HVAC_MODE_REASON_NAME, self._hvac_off_reason)
 
@@ -1792,6 +1800,15 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
 
     def _on_external_command_received(self):
         """Hook called for a valid command received through a public climate method."""
+        self.clear_chauffage_wake()
+
+    def clear_chauffage_wake(self):
+        """Publish the return of climate mode ownership, even for a same-value write."""
+        if self.chauffage_wake_until is not None:
+            self.chauffage_wake_until = None
+            if self.platform and self.platform.entities.get(self.entity_id) is self:
+                self.update_custom_attributes()
+                self.async_write_ha_state()
 
     @check_lock
     async def async_set_temperature(self, **kwargs):
@@ -2319,6 +2336,8 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
             )
 
         self._state_manager.add_custom_attributes(self._attr_extra_state_attributes)
+        if self.chauffage_wake_until is not None:
+            self._attr_extra_state_attributes["specific_states"]["chauffage_wake_until"] = self.chauffage_wake_until
 
         # Issue #2087 - published only once used, so that historic attributes are unchanged
         inhibition: InhibitionManager | None = getattr(self, "_inhibition", None)

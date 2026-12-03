@@ -40,6 +40,19 @@
     check(room(office).querySelector(".badge").textContent === "Pump flow path", "Missing pump room");
     check(root.querySelector(".section-head").textContent.includes("0 requested"), "Pump overrun counted as a heat request");
     check(!root.querySelector(".capacity"), "Missing coordinator data should hide capacity");
+
+    const change = {action: "preheat", decision: "scheduled_preheat", target: 20.5,
+      starts_at: 1796284800, mode: "heat", sensor: "sensor.office_next_change"};
+    render({schedule: {[office]: change}, requested_valves: [office], reported_opening: {[office]: 0.1}});
+    check(room(office).querySelector(".badge").textContent === "Opening to preheat", "Valve still travelling");
+    check(room(office).querySelector(".facts").textContent.includes("Scheduled target20.5°C"), "Missing new target");
+    check(room(office).querySelector(".link-list").textContent.includes("Chauffage schedule"), "Missing source sensor");
+    render({schedule: {[office]: change}, requested_valves: [office], reported_opening: {[office]: 1}});
+    check(room(office).querySelector(".badge").textContent === "Preheating", "Confirmed schedule join");
+    render({schedule: {[office]: {...change, action: "setback", decision: "scheduled_setback", mode: "off", target: null}},
+      requested_valves: []});
+    check(room(office).querySelector(".badge").textContent === "Setback soon", "Missing setback");
+    check(room(office).querySelector(".facts").textContent.includes("Scheduled targetOff"), "Scheduled Off shown as zero");
   }
   const result = document.getElementById("result");
   try {

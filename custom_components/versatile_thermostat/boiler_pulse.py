@@ -33,6 +33,7 @@ class PulseZone:
     slope_per_hour: float | None = None
     parkable: bool = False  # the retained command and last known endpoints still agree
     passive_only: bool = False  # SmartPI has ended local heating, but still permits circulation
+    setback: bool = False  # block new heating before the next scheduled temperature decrease
 
 
 @dataclass(frozen=True)
@@ -307,6 +308,8 @@ class PulseScheduler:
         key = zone.key
         if key in self._members:
             return self._admission_reasons[key]
+        if zone.setback:
+            return "scheduled_setback"
         if now < self._rest_until:
             return "burner_rest"
         if now < self._rooms[key].retry_after:
@@ -348,6 +351,11 @@ class PulseScheduler:
                 continue
             zone = zones[key]
             room = self._rooms[key]
+            if zone.setback:
+                # The runtime exempts rooms already receiving heat. Cancel an
+                # unserved request without treating it as a thermal cutoff.
+                self._release(key, now)
+                continue
             if key in deferred_openings:
                 # Another radiator owns a single-room override. No opening
                 # command was issued here, so its travel timer cannot expire.
@@ -383,6 +391,7 @@ class PulseScheduler:
         # reading breaks a pending two-minute run at the lower limit.
         candidates = {key for key, zone in zones.items() if not zone.passive_only} - self._members
         delays = {key: reason for key in candidates if (reason := self._start_delay(now, zones[key]))}
+        candidates = {key for key in candidates if not zones[key].setback}
         held = {}
         if now >= self._rest_until:
             due = {key for key in candidates if self._due(now, zones[key])

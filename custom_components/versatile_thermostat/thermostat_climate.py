@@ -955,6 +955,7 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
 
         adopted = before != value and getattr(state, attribute) == value
         if adopted:
+            self.clear_chauffage_wake()
             try:
                 self._record_underlying_tracking_command(entity_id, marker)
             except BaseException as err:
@@ -1197,6 +1198,7 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
 
     def _on_external_command_received(self):
         """Rearm the tracking budget for a new command received from Home Assistant."""
+        super()._on_external_command_received()
         self._cancel_all_underlying_temperature_candidates()
         self._underlying_tracking_attempts = 0
         self._underlying_tracking_suspended = False

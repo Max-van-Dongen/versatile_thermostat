@@ -190,6 +190,40 @@ full-open estimate, helper ceiling and waiting time when available. A solo
 override shows whether time or temperature qualified the room. **Pump flow
 path** identifies the radiator held for circulation after shutdown.
 
+### Sharing a run with a Chauffage schedule
+
+Starting with VTherm 10.6.6.post20, full-open pulse control reads the
+**Next change** sensor that Chauffage 0.10.0 or later exposes for each scheduled
+thermostat. VTherm finds the sensor through the Home Assistant entity registry,
+so you can rename it. Enable **Next change** and **Override** for each room
+you want to participate.
+[Chauffage schedule entities](https://github.com/armellarcier/ha-chauffage/blob/3d62dd188ac3221917a07cddcafd1815c39e2b92/docs/preheating.md)
+
+- **Within 45 minutes of a higher target**, a room can open its valve during
+  another room's active heat call. For example, an office scheduled to switch
+  to 20.5 °C at 09:00 can join a bedroom heat call from 08:15. The
+  upcoming target bounds preheating. The schedule alone cannot start the
+  boiler or keep it running after the other room finishes.
+- **A room scheduled Off** can wake early for the same shared run. This needs
+  its Chauffage **Planned preset** and **Override** entities to confirm the
+  current Off slot and the absence of an override. Use Chauffage 0.11.2 or
+  later for the current-slot HVAC mode attribute. If the run ends early,
+  VTherm returns the room to Off while it still owns the change. At the slot
+  boundary Chauffage takes over.
+- **Within 30 minutes of a lower target or Off**, a room skips new heat calls,
+  including requests to help another radiator meet the minimum output. For a
+  22:00 setback, this applies from 21:30. A room already receiving heat can
+  finish its current call.
+
+During a single-room override, an upcoming room can help form a group that
+meets the minimum radiator capacity. The coordinator waits for full-open
+confirmation before firing for the group. If their combined output is still
+too low, the single-room override continues. Pump overrun still applies.
+
+The boiler pulse diagnostics card shows the upcoming change and the scheduled
+target. Pausing Chauffage or activating a manual override returns that room to
+its ordinary control.
+
 ### Full-open pulse behavior
 
 Every coordinated pulse uses **Maximum flow**, including a pulse for a single

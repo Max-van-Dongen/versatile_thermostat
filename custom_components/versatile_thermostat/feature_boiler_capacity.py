@@ -29,14 +29,17 @@ def guarded(zone):
             or getattr(getattr(zone, "safety_manager", None), "is_safety_detected", False) is True)
 
 
-def available_room(zone, now_wall):
+def available_room(zone, now_wall, *, allow_scheduled_off=False):
     observed = getattr(zone, "last_temperature_measure", None)
-    return (getattr(zone, "is_ready", False) and str(zone.hvac_mode) == "heat"
+    mode = str(getattr(zone, "hvac_mode", None))
+    return (getattr(zone, "is_ready", False)
+            and ((mode == "heat" and finite(zone.target_temperature) is not None)
+                 or (mode == "off" and allow_scheduled_off))
             and not guarded(zone)
             and getattr(zone, "temperature_unit", UnitOfTemperature.CELSIUS) == UnitOfTemperature.CELSIUS
             and isinstance(observed, datetime)
             and 0 <= now_wall - observed.timestamp() <= ROOM_TEMPERATURE_TIMEOUT_SEC
-            and finite(zone.current_temperature) is not None and finite(zone.target_temperature) is not None)
+            and finite(zone.current_temperature) is not None)
 
 
 class BoilerCapacityControl:
@@ -73,7 +76,7 @@ class BoilerCapacityControl:
             self.closing_helpers.update(self.decision.helpers)
         self.decision = None
 
-    def plan(self, now, now_wall, zones, inputs, pulse, native, scheduler, boiler_on):
+    def plan(self, now, now_wall, zones, inputs, pulse, native, scheduler, boiler_on, scheduled_targets=None):
         controlled = {item.key: item for item in inputs}
         self.rooms = {}
         self.native = set(native)
@@ -81,19 +84,24 @@ class BoilerCapacityControl:
         for zone in zones:
             key = zone.entity_id
             item = controlled.get(key)
-            if (item is None and key not in native) or not available_room(zone, now_wall):
+            upcoming = (finite(scheduled_targets.get(key))
+                        if item and not item.setback and scheduled_targets else None)
+            if (item is None and key not in native) or not available_room(
+                    zone, now_wall, allow_scheduled_off=upcoming is not None):
                 continue
             config = getattr(zone, "entry_infos", None) or {}
             allowance = None
-            if item and config.get(HELPER_ENABLED) is True:
+            if item and not item.setback and config.get(HELPER_ENABLED) is True:
                 allowance = finite(config.get(HELPER_ALLOWANCE, DEFAULT_HELPER_ALLOWANCE))
             self.rooms[key] = CapacityRoom(
                 key=key, current=finite(zone.current_temperature), target=finite(zone.target_temperature),
                 rated_w=finite(config.get(RADIATOR_RATING)) or 0, helper_allowance=allowance,
-                residual_rise=scheduler.expected_helper_rise(item) if allowance is not None else 0,
+                residual_rise=(scheduler.expected_helper_rise(item)
+                               if allowance is not None or upcoming is not None else 0),
+                scheduled_target=upcoming,
             )
             position = getattr(zone, "boiler_pulse_valve_feedback", None)
-            if full_open(zone, position):
+            if str(zone.hvac_mode) == "heat" and full_open(zone, position):
                 confirmed.add(key)
         settings = self.settings
         previous = self.decision
@@ -111,7 +119,7 @@ class BoilerCapacityControl:
                                 and not self._closed_for_override(zone)}
         return self.decision
 
-    def permits(self, zones):
+    def permits(self, zones, schedule_ok=None):
         decision = self.decision
         if decision is None or self.closing_helpers:
             return False
@@ -124,6 +132,8 @@ class BoilerCapacityControl:
                 if decision.override_room is not None and not self._closed_for_override(zone):
                     return False
                 continue
+            if schedule_ok is not None and not schedule_ok(zone):
+                return False
             planned = self.rooms[key]
             if (not available_room(zone, now_wall) or finite(zone.current_temperature) != planned.current
                     or finite(zone.target_temperature) != planned.target):

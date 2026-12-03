@@ -6,6 +6,13 @@ const REASONS = {
   lower_limit: "Reached the lower limit",
   lower_limit_forecast: "Approaching the lower limit",
   joined_cooling: "Joined this run while cooling",
+  scheduled_preheat: "Joining this run for the next Chauffage heating slot",
+  scheduled_setback: "Skipping a new heat call before the scheduled setback",
+  waiting_for_shared_heat: "Waiting for another room to heat before preheating",
+  preheat_unavailable: "Room is currently ineligible for shared preheating",
+  heating_continues: "Finishing a heat call that was already active",
+  ordinary_heat_request: "Heating for the current target",
+  schedule_target_reached: "Residual heat is expected to cover the scheduled target",
   cutoff_reached: "Reached its predicted cutoff",
   valve_reopen_delay: "Waiting 3 minutes after the heat call ended",
   waiting_for_stable_demand: "Waiting for 2 minutes at or below the lower limit",
@@ -146,6 +153,11 @@ function roomStatus(id, pulse, climate) {
   if (has(pulse.excluded_zones, id)) return ["Excluded", "warn"];
   const capacity = pulse.capacity;
   if (capacity?.override_room === id) return ["Single-room override", "warn"];
+  const schedule = pulse.schedule?.[id];
+  if (schedule?.decision === "scheduled_preheat") {
+    return pulse.reported_opening?.[id] === 1 ? ["Preheating", "hot"] : ["Opening to preheat", "warn"];
+  }
+  if (schedule?.decision === "scheduled_setback" && pulse.parked_valve !== id) return ["Setback soon", "cool"];
   if (array(capacity?.helpers).includes(id)) {
     return pulse.reported_opening?.[id] === 1 ? ["Helping", "hot"] : ["Opening to help", "warn"];
   }
@@ -380,6 +392,7 @@ class BoilerPulseCard extends HTMLElement {
     const known = new Set([
       ...Object.keys(asObject(pulse.room_decisions)), ...Object.keys(asObject(pulse.reported_opening)),
       ...Object.keys(asObject(pulse.native_zones)), ...Object.keys(asObject(pulse.excluded_zones)),
+      ...Object.keys(asObject(pulse.schedule)),
       ...Object.keys(asObject(pulse.heat_balance_minutes)), ...array(pulse.requested_valves),
       ...array(pulse.recovery_zones), pulse.blocking_zone, pulse.parked_valve, pulse.closing_parked_valve,
       ...array(pulse.capacity?.callers), ...array(pulse.capacity?.helpers), pulse.capacity?.override_room,
@@ -410,6 +423,7 @@ class BoilerPulseCard extends HTMLElement {
     const live = validState(sensor) ? asObject(sensor.attributes.live) : {};
     const smart = asObject(live.power?.boiler_flow), model = asObject(live.model), twin = asObject(live.analysis?.twin);
     const decision = asObject(pulse.room_decisions?.[id]);
+    const schedule = asObject(pulse.schedule?.[id]);
     const [label, tone] = roomStatus(id, pulse, climate);
     const name = room.name || climate?.attributes.friendly_name || relativeName(id);
     const header = group("div", "room", group("div", "room-top", node("span", "room-name", name),
@@ -430,8 +444,9 @@ class BoilerPulseCard extends HTMLElement {
       node("span", "", request === null ? "Valve command " + unit(a.valve_open_percent, "%") : "Pulse request " + unit(request, "%"))));
     const capacityRole = array(capacity.helpers).includes(id) ? "Providing radiator capacity for another room" :
       capacity.override_room === id ? readable(capacity.reason) : null;
-    const why = capacityRole || pulse.native_zones?.[id] || pulse.excluded_zones?.[id] ||
-      (pulse.blocking_zone === id ? pulse.reason : null) || decision.reason;
+    const why = pulse.excluded_zones?.[id] || (pulse.blocking_zone === id ? pulse.reason : null) ||
+      (schedule.decision === "preheat_unavailable" && pulse.native_zones?.[id]) ||
+      schedule.decision || capacityRole || pulse.native_zones?.[id] || decision.reason;
     if (why) {
       const limit = number(pulse.room_temperature_timeout_sec);
       const reason = why === "room_measurement_stale" && limit !== null
@@ -448,6 +463,10 @@ class BoilerPulseCard extends HTMLElement {
       meter("Pulse request", request, "heat"), meter("Reported valve", readback, "water")));
     body.append(facts([
       ["Thermostat valve command", unit(a.valve_open_percent, "%")],
+      ...(schedule.action ? [
+        ["Next Chauffage change", timeOf(number(schedule.starts_at) * 1000)],
+        ["Scheduled target", schedule.target == null ? readable(schedule.mode) : localTemp(schedule.target)],
+      ] : []),
       ...(has(capacity.estimated_w, id) ? [["Estimated full-open output", unit(capacity.estimated_w[id], " W", 0)]] : []),
       ...(has(capacity.helper_ceiling_c, id) ? [["Helper temperature limit", localTemp(capacity.helper_ceiling_c[id])]] : []),
       ...(has(capacity.waiting_seconds, id) ? [["Time waiting for capacity", minutes(capacity.waiting_seconds[id])]] : []),
@@ -479,6 +498,7 @@ class BoilerPulseCard extends HTMLElement {
     const links = node("div", "link-list");
     if (climate) links.append(this.moreInfo("Thermostat history", id));
     if (sensor && diagId) links.append(this.moreInfo("SmartPI diagnostics", diagId));
+    if (schedule.sensor) links.append(this.moreInfo("Chauffage schedule", schedule.sensor));
     if (links.childElementCount) body.append(links);
     return details;
   }

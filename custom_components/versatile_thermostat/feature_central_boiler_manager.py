@@ -567,7 +567,8 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
         after = event.data.get("new_state")
         if before is not None and after is not None and before.state == after.state:
             # Ignore timestamp and diagnostic churn from the control pass itself.
-            fields = ("temperature", "current_temperature", "hvac_action", "valve_open_percent")
+            fields = ("temperature", "current_temperature", "hvac_action", "valve_open_percent",
+                      "hvac_mode", "target_temp_low", "target_temp_high", "preset_name", "restored", "assumed_state")
             if all(before.attributes.get(key) == after.attributes.get(key) for key in fields):
                 return
         await self.calculate_central_boiler_state(event)

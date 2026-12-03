@@ -16,6 +16,7 @@ from .boiler_flow import (
     choose_flow,
     finite,
 )
+from .chauffage_schedule import schedule_entity_ids
 
 _LOGGER = get_vtherm_logger(__name__)
 
@@ -74,6 +75,7 @@ class BoilerFlowManager:
         for zone in self._zones():
             entity_ids.add(zone.entity_id)
             if self.pulse:
+                entity_ids.update(schedule_entity_ids(self.hass, zone.entity_id))
                 for valve in getattr(zone, "activable_underlying_entities", ()) or ():
                     for entity_id in (valve.entity_id, getattr(valve, "closing_degree_entity_id", None)):
                         if entity_id and entity_id.startswith("number."):

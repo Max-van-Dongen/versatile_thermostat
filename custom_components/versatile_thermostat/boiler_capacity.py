@@ -17,6 +17,7 @@ class CapacityRoom:
     rated_w: float = 0
     helper_allowance: float | None = None
     residual_rise: float = 0
+    scheduled_target: float | None = None
 
     def watts(self, supply, exponent):
         """ΔT50 catalogue rating, assuming the design 10 °C supply/return spread."""
@@ -28,6 +29,8 @@ class CapacityRoom:
 
     @property
     def helper_ceiling(self):
+        if (scheduled := finite(self.scheduled_target)) is not None:
+            return scheduled
         allowance, target = finite(self.helper_allowance), finite(self.target)
         if allowance is None or allowance < 0 or target is None:
             return None
