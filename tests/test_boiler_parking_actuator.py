@@ -22,7 +22,7 @@ async def test_last_open_valve_does_not_move_at_local_cut_or_overrun_end(
     algo = room.prop_algorithm = SmartPI(hass, 5, 0, 0, "Office")
     algo.est.learn_ok_count_a = 2
     algo.est.b_meas_hist.extend([algo.est.b] * AB_MIN_SAMPLES_B)
-    handler = SmartPIHandler(room)
+    handler = room._algo_handler = SmartPIHandler(room)
     handler.on_scheduler_ready(room.cycle_scheduler)
     opening = "number.mock_opening_degree"
     closing = "number.mock_closing_degree"
@@ -41,8 +41,9 @@ async def test_last_open_valve_does_not_move_at_local_cut_or_overrun_end(
     }
 
     async def tick():
-        await handler.control_heating()
+        await room.async_control_heating()
         await hass.async_block_till_done()
+        return hass.states.get(room.entity_id).attributes["hvac_action"]
 
     with (
         patch.object(MockNumber, "set_native_value", capture),
@@ -52,20 +53,26 @@ async def test_last_open_valve_does_not_move_at_local_cut_or_overrun_end(
         await tick()
         assert writes == [(opening, 100), (closing, 0)]
         context.update(boiler_active=True, pulse_valve_feedback=1.0, pulse_last_open=True)
-        await tick()
+        assert await tick() == "heating"
         # A local control tick can see the warm sensor before central shutdown.
         current.return_value = room.target_temperature + 1
         await tick()
         assert algo.guards.guard_cut_active
         assert writes == [(opening, 100), (closing, 0)]
         context.update(boiler_active=False, pulse_last_open=False, pulse_parked=True, pulse_overrun=True)
-        await tick()
+        assert await tick() == "idle"
         context["pulse_overrun"] = False
-        await tick()
+        assert await tick() == "idle"
+        assert writes == [(opening, 100), (closing, 0)]
+
+        # Recall the same open valve and publish heating without moving it.
+        current.return_value = 18
+        context.update(boiler_active=True, pulse_parked=False, pulse_last_open=True)
+        assert await tick() == "heating"
         assert writes == [(opening, 100), (closing, 0)]
 
         # A different room claims the circuit. The explicit release moves it once.
-        context.update(pulse_parked=False, pulse_opening=0.0)
+        context.update(pulse_last_open=False, pulse_opening=0.0)
         await tick()
         await tick()
         assert writes == [(opening, 100), (closing, 0), (opening, 0), (closing, 100)]

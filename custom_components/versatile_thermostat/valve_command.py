@@ -3,6 +3,7 @@
 from datetime import datetime
 import time
 
+from homeassistant.components.climate import HVACAction, HVACMode
 from vtherm_api.log_collector import get_vtherm_logger
 
 from .boiler_flow import finite
@@ -29,6 +30,14 @@ class ValveCommandMixin:
     _auto_regulation_dpercent: float | None
     _auto_regulation_period_min: int | None
     _pulse_command_applied = False
+
+    def calculate_hvac_action(self, under_list: list | None = None) -> None:
+        """Show idle while a valve stays open solely for circulation."""
+        super().calculate_hvac_action(under_list)
+        if self.hvac_mode == HVACMode.HEAT and self._attr_hvac_action == HVACAction.HEATING:
+            context = self.boiler_flow_context
+            if context and context.get("pulse_parked") is True and context.get("pulse_opening") == 1.0:
+                self._attr_hvac_action = HVACAction.IDLE
 
     @property
     def boiler_pulse_valve_feedback(self) -> float | None:

@@ -284,7 +284,10 @@ On the central boiler binary sensor, inspect `central_boiler_manager.dynamic_flo
 `requested_valves` (rooms selected for pulse heat, including capacity helpers) with `reported_opening` (0 to 1)
 to see which requested rooms have confirmed full opening. `parked_valve` identifies the room held open between heat
 calls. In that room the card shows **Holding open** and a 0% pulse request while
-the thermostat valve command can remain at 100%. On a handoff, `closing_parked_valve`
+the thermostat valve command can remain at 100%. The room stays in Heat mode and
+reports an Idle HVAC action while its valve is held open between calls or for pump
+overrun. When the room resumes heating, its action returns to Heating even if
+the valve stays at 100%. On a handoff, `closing_parked_valve`
 identifies the row marked **Closing**. The pulse water request stays at zero while
 the card shows **Waiting for valve closure**. Once the run is authorized,
 `requested_flow` is the configured maximum.
