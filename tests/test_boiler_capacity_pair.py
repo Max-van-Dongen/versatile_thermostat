@@ -178,7 +178,7 @@ async def test_override_waits_for_other_callers_to_close_and_full_selected_readb
         assert manager.is_on and commands(calls)[-1] == 75
 
 
-async def test_cold_override_closes_an_unconfirmed_helper_even_if_its_rating_would_suffice(hass, rooms):
+async def test_deepening_deficit_keeps_the_existing_helper_opening_deadline(hass, rooms, freezer):
     manager, office, kitchen, living, calls = rooms
     with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
         await evaluate(hass, manager)
@@ -186,7 +186,15 @@ async def test_cold_override_closes_an_unconfirmed_helper_even_if_its_rating_wou
         manager._nb_active_device_number_entity.native_value = 2
         office.boiler_pulse_valve_feedback = 1.0
         living.boiler_pulse_valve_feedback = 0.3
+        freezer.tick(timedelta(seconds=90))
         office.current_temperature = 18.9
+        await evaluate(hass, manager)
+        assert living.valve_open_percent == 100
+        freezer.tick(timedelta(seconds=89))
+        await evaluate(hass, manager)
+        assert living.valve_open_percent == 100
+        assert not timer.called and set(commands(calls)) <= {0}
+        freezer.tick(timedelta(seconds=1))
         await evaluate(hass, manager)
         assert office.valve_open_percent == 100
         assert living.valve_open_percent == kitchen.valve_open_percent == 0

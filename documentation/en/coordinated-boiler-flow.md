@@ -126,7 +126,7 @@ authorize heat on its own in this mode.
 
 To run a 7 kW minimum-output boiler with full-open pulses:
 
-1. Install **VTherm 10.6.6.post18** and **SmartPI 0.6.6.post5**, or later
+1. Install **VTherm 10.6.6.post19** and **SmartPI 0.6.6.post5**, or later
    compatible versions of both forks, and restart Home Assistant. The
    paired SmartPI controller understands the separate helper limit above a
    room's usual control band.
@@ -164,9 +164,12 @@ each radiator.
 
 If confirmed capacity falls short, the boiler waits. With the default settings,
 a calling room qualifies for a solo run when it has waited 30 minutes or falls
-more than 1°C below target. The temperature condition applies immediately,
-including while a helper is opening. VTherm waits for the selected caller to
-report fully open and the other rooms to report closed before heating. The
+more than 1°C below target. If eligible radiators together can meet the minimum,
+VTherm requests the smallest suitable group and allows up to three minutes for
+its valves to open. Heating can start as soon as enough full-open capacity is
+confirmed. If the attempt falls short or no eligible group can reach the
+minimum, the qualifying room can heat alone. For that solo run, VTherm waits for
+the caller to report fully open and the other rooms to report closed. The
 central demand sensors must still be available. That single-room run can then
 proceed below both the capacity minimum and the usual active-device or power
 thresholds. A new combination with enough capacity can take over once its valves

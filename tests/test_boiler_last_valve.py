@@ -125,6 +125,13 @@ async def test_office_sends_no_close_or_reopen_until_kitchen_requests_heat(
         assert not manager.is_on and timer.call_count == 1
         office.reported_positions = (0, 0)
         await evaluate(hass, manager)
+        if use_helper:
+            # The kitchen also qualifies for the living room's capacity.
+            # Releasing the office cannot start heat before this helper opens.
+            assert living.valve_open_percent == 100
+            assert timer.call_count == 1
+            living.boiler_pulse_valve_feedback = 1.0
+            await evaluate(hass, manager)
         assert timer.call_count == 2
         await timer.call_args.args[2](None)
         assert manager.is_on and values(calls, "number.flow")[-1] == 75

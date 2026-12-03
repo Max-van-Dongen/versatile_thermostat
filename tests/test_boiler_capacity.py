@@ -106,23 +106,27 @@ def test_sufficient_feasible_load_gets_time_to_open_and_stuck_helper_is_replaced
     assert opened.reason == "capacity_ready" and opened.permits(opened.confirmed)
 
 
-def test_cold_room_uses_solo_override_during_unconfirmed_travel_and_restores_proven_capacity():
+def test_cold_room_requests_smallest_viable_group_and_takes_confirmed_alternative():
     planner = CapacityPlanner()
     rooms = [room("office", 2100, target=22), room("small", 4900, helper=1), room("big", 5400, helper=1)]
-    solo = plan(planner, 0, rooms, confirmed={"office"})
-    assert solo.reason == "capacity_deficit_override" and solo.valves == {"office"}
+    scheduled = plan(planner, 0, rooms, confirmed={"office"})
+    assert scheduled.reason == "waiting_for_capacity_valves" and scheduled.valves == {"office", "small"}
+    assert scheduled.override_room is None and not scheduled.permits({"office"})
     # Even though the lowest-surplus option is closed, the larger eligible
     # helper now has real full-open confirmation. Use that load immediately.
-    grouped = plan(planner, 5, rooms, confirmed={"office", "big"}, on=True)
+    grouped = plan(planner, 5, rooms, confirmed={"office", "big"})
     assert grouped.reason == "capacity_ready"
     assert grouped.valves == {"office", "big"} and grouped.override_room is None
 
 
-def test_timeout_rescues_one_even_when_an_unconfirmed_plan_exists():
+def test_wait_limit_qualifies_solo_but_does_not_cancel_or_restart_group_travel():
     planner = CapacityPlanner()
     rooms = [room("office", 3500), room("living", 3500, helper=1)]
     plan(planner, 0, rooms, confirmed={"office"}, wait_seconds=60)
-    rescue = plan(planner, 60, rooms, confirmed={"office"}, wait_seconds=60)
+    for now in (60, 170, 179):
+        trial = plan(planner, now, rooms, confirmed={"office"}, wait_seconds=60)
+        assert trial.helpers == {"living"} and not trial.permits({"office"})
+    rescue = plan(planner, 180, rooms, confirmed={"office"}, wait_seconds=60)
     assert rescue.override_room == "office" and not rescue.helpers
     assert rescue.permits({"office"}) and not rescue.permits(set())
 
@@ -130,9 +134,9 @@ def test_timeout_rescues_one_even_when_an_unconfirmed_plan_exists():
 @pytest.mark.parametrize("stuck", [False, True])
 def test_solo_can_transfer_to_a_new_genuine_call_without_confirming_a_closed_valve(stuck):
     p = CapacityPlanner()
-    # The living room is initially only a possible helper. Its valve is closed,
-    # so the cold office starts by itself rather than waiting for its travel.
-    rooms = [room("office", 3200, target=22), room("living", 3800, target=20, helper=1)]
+    # The living room is at its helper ceiling at first. Its own later call
+    # provides a viable group during an already established solo run.
+    rooms = [room("office", 3200, target=22), room("living", 3800, target=19, helper=1)]
     office, both = {"office"}, {"office", "living"}
     assert plan(p, 0, rooms, confirmed=office).override_room == "office"
     assert plan(p, 10, rooms, confirmed=office, on=True).permits(office)
@@ -164,6 +168,61 @@ def test_invalid_input_pause_retains_only_ongoing_caller_wait():
     after = plan(p, 1801, rooms, callers=both, confirmed=both)
     assert after.waiting_seconds == {"office": 0, "bedroom": 1801}
     assert after.override_room == "bedroom"
+
+
+def test_qualified_trial_keeps_one_deadline_across_new_helpers_and_invalid_input():
+    planner = CapacityPlanner()
+    rooms = [room("office", 2100, target=22), room("fit", 4900, helper=1), room("large", 5500, helper=1)]
+    office = {"office"}
+    assert plan(planner, 0, rooms, confirmed=office).helpers == {"fit"}
+    # A slightly smaller adequate radiator doesn't justify reversing motors.
+    rooms[1] = replace(rooms[1], rated_w=5600)
+    assert plan(planner, 30, rooms, confirmed=office).helpers == {"fit"}
+    # That helper becomes too warm. The replacement only has the time left
+    # from the original command, even across a temporary supply sensor fault.
+    rooms[1] = replace(rooms[1], current=22)
+    assert plan(planner, 160, rooms, confirmed=office).helpers == {"large"}
+    planner.retain_callers(office)
+    assert plan(planner, 179, rooms, confirmed=office).helpers == {"large"}
+    for now in (180, 181, 250, 600):
+        rescue = plan(planner, now, rooms, confirmed=office, on=now > 180)
+        assert rescue.override_room == "office" and not rescue.helpers
+    # The initial helper returning cannot cause another failed attempt either.
+    rooms[1] = replace(rooms[1], current=20, rated_w=4900)
+    assert plan(planner, 620, rooms, confirmed=office, on=True).override_room == "office"
+
+
+def test_confirmation_at_deadline_wins_and_flicker_before_ignition_cannot_restart_trial():
+    planner = CapacityPlanner()
+    rooms = [room("office", 2100, target=22), room("living", 4900, helper=1)]
+    office, both = {"office"}, {"office", "living"}
+    assert plan(planner, 0, rooms, confirmed=office).helpers == {"living"}
+    ready = plan(planner, 180, rooms, confirmed=both)
+    assert ready.permits(both) and ready.override_room is None
+    # The actuator loses confirmation during the ordinary boiler start delay.
+    failed = plan(planner, 181, rooms, confirmed=office)
+    assert failed.override_room == "office"
+
+
+def test_replacement_of_solo_caller_starts_a_fresh_viable_group():
+    p = CapacityPlanner()
+    rooms = [room("office", 1500, target=22), room("bedroom", 2200, target=22),
+             room("kitchen", 4900, helper=1)]
+    assert plan(p, 0, rooms, confirmed={"office"}).override_room == "office"
+    new_call = plan(p, 600, rooms, callers={"bedroom"}, confirmed={"bedroom"})
+    assert new_call.override_room is None and new_call.helpers == {"kitchen"}
+
+
+def test_group_becoming_viable_during_solo_start_delay_can_prevent_first_ignition():
+    p = CapacityPlanner()
+    rooms = [room("office", 2100, target=22), room("kitchen", 4900, target=20, current=21, helper=1)]
+    assert plan(p, 0, rooms, confirmed={"office"}).override_room == "office"
+    rooms[1] = replace(rooms[1], current=20)
+    delayed = plan(p, 20, rooms, confirmed={"office"})
+    assert delayed.override_room is None and delayed.helpers == {"kitchen"}
+    assert not delayed.permits({"office"})
+    assert plan(p, 200, rooms, confirmed={"office"}).override_room == "office"
+    assert plan(p, 501, rooms, confirmed={"office"}).override_room == "office"
 
 
 def test_solved_runtime_does_not_earn_a_wait_override():

@@ -132,10 +132,16 @@ class CapacityDecision:
 
 
 @dataclass
+class _GroupOpening:
+    deadline: float
+    requested: set[tuple[frozenset[str], frozenset[str]]]
+
+
+@dataclass
 class _SoloOverride:
     room: str
     reason: str
-    attempted: set[tuple[frozenset[str], frozenset[str]]]
+    known_groups: set[tuple[frozenset[str], frozenset[str]]]
     heated: bool = False
     opening_group: tuple[frozenset[str], frozenset[str]] | None = None
     deadline: float | None = None
@@ -145,9 +151,9 @@ class _SoloOverride:
         if self.opening_group != group or (self.deadline is not None and now >= self.deadline):
             self.opening_group = None
             self.deadline = None
-        if self.heated and group and group not in self.attempted:
+        if self.heated and group and group not in self.known_groups:
             self.opening_group = group
-            self.attempted.add(group)
+            self.known_groups.add(group)
         if self.opening_group and not boiler_on and self.deadline is None:
             self.deadline = now + OPEN_TIMEOUT
         return bool(self.opening_group)
@@ -164,14 +170,18 @@ class CapacityPlanner:
         self._last = None
         self._decision = None
         self._solo = None
+        self._group_opening = None
 
     def retain_callers(self, keys):
         """During an invalid input interval, only preserve continuous genuine waits."""
         self._waiting_since = {key: start for key, start in self._waiting_since.items() if key in keys}
+        if not self._waiting_since:
+            self._group_opening = None
         self._opening_since.clear()
         self._retry_after.clear()
         self._decision = None
-        self._solo = None
+        if self._solo and self._solo.room not in self._waiting_since:
+            self._solo = None
 
     def update(self, *, now, rooms, callers, confirmed, minimum_w, supply, exponent, wait_seconds,
                deficit, boiler_on=False):
@@ -186,6 +196,8 @@ class CapacityPlanner:
         watts = {key: room.watts(supply, exponent) for key, room in rooms.items()}
         ceilings = {key: room.helper_ceiling for key, room in rooms.items() if room.helper_ceiling is not None}
         previous = self._decision
+        if callers.isdisjoint(self._waiting_since):
+            self._group_opening = None
         self._waiting_since = {key: self._waiting_since.get(key, now) for key in callers}
         if previous and boiler_on and previous.permits(confirmed):
             for key in callers & previous.valves & confirmed:
@@ -209,10 +221,10 @@ class CapacityPlanner:
         expected_callers = callers - overdue_valves
         required = minimum_w - sum(watts[key] for key in expected_callers)
         helpers = _choose_helpers(required, candidates) if callers else frozenset()
-        # Avoid moving two valves during a run just to improve excess wattage
-        # slightly. Drop unnecessary helpers as soon as fewer will suffice.
-        if (previous and boiler_on and len(helpers) == len(previous.helpers) and helpers
-                and previous.helpers <= dict(candidates).keys() and previous.helpers <= confirmed
+        # Keep an adequate, equally small group while its valves move or heat.
+        if (previous and len(helpers) == len(previous.helpers) and helpers
+                and (self._group_opening or (boiler_on and previous.helpers <= confirmed))
+                and previous.helpers <= dict(candidates).keys()
                 and sum(watts[key] for key in previous.helpers) >= required):
             helpers = previous.helpers
         selected = callers | helpers
@@ -239,6 +251,12 @@ class CapacityPlanner:
         offer = (callers, helpers) if enough_planned else None
         if enough_open or (self._solo and self._solo.room not in callers):
             self._solo = None
+        if self._solo and offer and not self._solo.known_groups and not (self._solo.heated or boiler_on):
+            # Capacity appeared before the first solo ignition, for example
+            # during the boiler start delay. No group has had its turn yet.
+            self._solo = None
+        if offer and not enough_open and not self._solo and self._group_opening is None:
+            self._group_opening = _GroupOpening(now + OPEN_TIMEOUT, set())
         if self._solo:
             if self._solo.try_new_group(now, offer, boiler_on):
                 reason = "waiting_for_capacity_valves"
@@ -255,14 +273,26 @@ class CapacityPlanner:
             cold = {key for key in callers if temperature_deficit(key) > deficit + 1e-6}
             overdue = {key for key in callers if now - self._waiting_since[key] >= wait_seconds}
             eligible = cold | overdue
-            if eligible:
+            # The first viable group gets one valve-travel window. A call
+            # becoming urgent partway through that window does not restart it.
+            group_can_open = offer and self._group_opening and now < self._group_opening.deadline
+            if eligible and not group_can_open:
                 # Prefer a room able to accept heat, then the longest waiting.
                 override = min(eligible, key=lambda k: (k not in confirmed, self._waiting_since[k], -temperature_deficit(k), k))
                 reason = "capacity_deficit_override" if override in cold else "capacity_wait_override"
-                self._solo = _SoloOverride(override, reason, {offer} if offer else set())
+                known = self._group_opening.requested.copy() if self._group_opening else set()
+                if offer:
+                    # A different group selected at the deadline is already
+                    # known. Its presence alone must not interrupt the rescue.
+                    known.add(offer)
+                self._solo = _SoloOverride(override, reason, known)
         if override:
             selected = frozenset([override])
             helpers = frozenset()
+        if self._solo or not offer or (enough_open and boiler_on):
+            self._group_opening = None
+        elif self._group_opening:
+            self._group_opening.requested.add(offer)
         self._opening_since = {key: self._opening_since.get(key, now) for key in selected - confirmed}
         self._decision = CapacityDecision(callers, selected, helpers, override, reason, minimum_w, watts,
                                           confirmed, elapsed, ceilings, wait_seconds, deficit)
