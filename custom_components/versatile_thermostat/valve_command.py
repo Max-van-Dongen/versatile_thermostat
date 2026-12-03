@@ -6,6 +6,7 @@ import time
 from vtherm_api.log_collector import get_vtherm_logger
 
 from .boiler_flow import finite
+from .valve_limit_status import paired_limits_overridden
 
 _LOGGER = get_vtherm_logger(__name__)
 
@@ -91,25 +92,48 @@ class ValveCommandMixin:
     def _reported_valve_positions(self, under, *, require_fresh, require_full_travel) -> list[float]:
         if not under.is_initialized or not under.entity_id:
             return []
+        closing_id = getattr(under, "closing_degree_entity_id", None)
+        if closing_id == under.entity_id:
+            return []
         positions = []
-        for entity_id, closing in ((under.entity_id, False), (getattr(under, "closing_degree_entity_id", None), True)):
+        stale = False
+        percentage_pair = bool(closing_id)
+        current_full_reports = True
+        check_command = getattr(under, "full_open_report_is_current", None)
+        now = time.time()
+        for entity_id, closing in ((under.entity_id, False), (closing_id, True)):
             if not entity_id:
                 continue
             state = self.hass.states.get(entity_id)
             if state is None or state.attributes.get("assumed_state") or state.attributes.get("restored"):
                 return []
-            reported = getattr(state, "last_reported", state.last_updated)
-            age = time.time() - reported.timestamp()
-            if age < 0 or (require_fresh and age > 1800):
+            reported = getattr(state, "last_reported", state.last_updated).timestamp()
+            age = now - reported
+            if age < 0:
                 return []
+            stale |= age > 1800
             value = finite(state.state)
             maximum = finite(state.attributes.get("max"))
             if value is None or maximum is None or maximum <= 0 or not 0 <= value <= maximum:
                 return []
             if require_full_travel and not closing and under.max_opening_degree is not None and under.max_opening_degree < maximum:
                 return []
+            if require_full_travel and closing_id and maximum < 100:
+                # A restricted degree range cannot prove full travel.
+                return []
+            percentage_pair &= maximum == 100 and finite(state.attributes.get("min")) == 0
+            if closing_id and check_command and not check_command(entity_id, reported):
+                current_full_reports = False
             fraction = value / maximum
             positions.append(1.0 - fraction if closing else fraction)
+
+        full_pair = bool(closing_id) and min(positions) == 1.0
+        if full_pair and (paired_limits_overridden(self.hass, under) or (percentage_pair and not current_full_reports)):
+            return []
+        # At 100/0 the TRV's heating and idle settings both hold it open.
+        # A quiet position sensor or a partially open pair has no such guarantee.
+        if require_fresh and stale and not (percentage_pair and full_pair):
+            return []
         return positions
 
     def apply_valve_command_percent(

@@ -16,6 +16,7 @@ from custom_components.versatile_thermostat.thermostat_climate_valve import (
 )
 from custom_components.versatile_thermostat.opening_degree_algorithm import OpeningClosingDegreeCalculation
 from custom_components.versatile_thermostat.underlyings import UnderlyingClimate, UnderlyingValve, UnderlyingValveRegulation
+from custom_components.versatile_thermostat.valve_command import ValveCommandMixin
 from custom_components.versatile_thermostat.feature_repair_incorrect_state_manager import FeatureRepairIncorrectStateManager
 
 from .commons import *
@@ -1492,6 +1493,77 @@ async def test_valve_repair_opening_tolerance(hass: HomeAssistant, regulated, ob
     with patch.object(valve, "send_percent_open", new=AsyncMock()) as send:
         assert await valve.check_and_repair() is expected_repair
         assert send.await_count == int(expected_repair)
+
+
+@pytest.mark.parametrize("changed, untouched, narrow, full", [
+    ("number.opening", "number.closing", 3, 100),
+    ("number.closing", "number.opening", 97, 0),
+])
+async def test_paired_valve_requires_new_report_only_for_changed_bound(hass, changed, untouched, narrow, full):
+    """Old endpoints survive repeated full-open writes, but cannot undo a later narrow command."""
+    thermostat = MagicMock()
+    valve = UnderlyingValveRegulation(hass, thermostat, "number.opening", "number.closing", MagicMock())
+    old_report = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    restore_time = old_report + timedelta(hours=4)
+    new_report = restore_time + timedelta(seconds=1)
+    during_dispatch = []
+
+    async def record_dispatch(**kwargs):
+        during_dispatch.append((
+            valve.full_open_report_is_current(changed, old_report.timestamp()),
+            valve.full_open_report_is_current(changed, new_report.timestamp()),
+            valve.full_open_report_is_current(untouched, old_report.timestamp()),
+        ))
+
+    with patch.object(valve, "hass_services_async_call", side_effect=record_dispatch), patch(
+        "custom_components.versatile_thermostat.underlyings.dt_util.utcnow", return_value=restore_time
+    ) as clock:
+        await valve.send_value_to_number(changed, full)
+        await valve.send_value_to_number(changed, narrow)
+        await valve.send_value_to_number(changed, full)
+        clock.return_value = new_report + timedelta(seconds=5)
+        await valve.send_value_to_number(changed, full)
+
+    assert during_dispatch == [
+        (True, True, True),
+        (False, False, True),
+        (False, True, True),
+        (False, True, True),
+    ]
+    assert not valve.full_open_report_is_current(changed, restore_time.timestamp())
+
+
+@pytest.mark.freeze_time("2026-12-03 02:00:00")
+async def test_boiler_feedback_after_paired_valve_close_and_reopen(hass, freezer):
+    """A retained full-open pair cannot confirm a new boiler run after a local close."""
+    room = ValveCommandMixin()
+    room.hass = hass
+    thermostat = MagicMock()
+    climate = UnderlyingClimate(hass, thermostat, "climate.trv")
+    valve = UnderlyingValveRegulation(hass, thermostat, "number.opening", "number.closing", climate)
+    valve._is_initialized = True
+    room.activable_underlying_entities = [valve]
+    bounds = {"min": 0, "max": 100}
+    hass.states.async_set(climate.entity_id, "heat")
+    hass.states.async_set(valve.opening_degree_entity_id, 100, bounds)
+    hass.states.async_set(valve.closing_degree_entity_id, 0, bounds)
+    freezer.tick(timedelta(hours=4))
+    assert room.boiler_pulse_valve_feedback == 1.0
+
+    with patch.object(valve, "hass_services_async_call", new_callable=AsyncMock):
+        await valve.send_percent_open(0)
+        assert room.boiler_pulse_valve_feedback is None
+        freezer.tick(timedelta(minutes=1))
+        await valve.send_percent_open(100)
+        assert room.boiler_pulse_valve_feedback is None
+
+        freezer.tick(timedelta(seconds=1))
+        hass.states.async_set(valve.opening_degree_entity_id, 100, bounds)
+        assert room.boiler_pulse_valve_feedback is None
+        freezer.tick(timedelta(seconds=1))
+        await valve.send_percent_open(100)
+        hass.states.async_set(valve.closing_degree_entity_id, 0, bounds)
+        assert room.boiler_pulse_valve_feedback == 1.0
 
 
 @pytest.mark.parametrize("opening_success, closing_success", [(True, True), (True, False), (False, True), (False, False)])

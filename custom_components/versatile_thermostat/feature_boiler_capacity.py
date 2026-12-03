@@ -15,7 +15,7 @@ ROOM_TEMPERATURE_TIMEOUT_SEC = 24 * 60 * 60
 
 
 def full_open(zone, position):
-    """Require the thermostat command and every fresh device endpoint to agree."""
+    """Require the thermostat command and every confirmed device endpoint to agree."""
     return getattr(zone, "valve_open_percent", None) == 100 and position == 1.0
 
 

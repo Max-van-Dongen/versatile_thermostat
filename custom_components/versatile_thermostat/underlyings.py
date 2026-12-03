@@ -1677,6 +1677,7 @@ class UnderlyingValveRegulation(UnderlyingValve):
         self._opening_threshold: int = opening_threshold
         self._seed_attempted_targets: set[str] = set()
         self._seed_diagnostics: dict[str, str] = {}
+        self._full_open_report_after: dict[str, float | None] = {}
 
         if self._min_opening_degree >= self._max_opening_degree:
             self._min_opening_degree = self._opening_threshold
@@ -1914,6 +1915,26 @@ class UnderlyingValveRegulation(UnderlyingValve):
         value twice for valve-regulation underlyings.
         """
         return raw_percent
+
+    def full_open_report_is_current(self, entity_id: str, reported_at: float) -> bool:
+        """A conflicting degree command needs a new report after opening again."""
+        if entity_id not in self._full_open_report_after:
+            return True
+        reopened_at = self._full_open_report_after[entity_id]
+        return reopened_at is not None and reported_at > reopened_at
+
+    @overrides
+    async def send_value_to_number(self, number_entity_id: str, value: int):
+        """Invalidate the affected member of a paired full-open report before sending."""
+        if self.has_closing_degree_entity:
+            if self.is_command_blocked(number_entity_id.split(".")[0], SERVICE_SET_VALUE):
+                return
+            full_open_value = 100 if number_entity_id == self._opening_degree_entity_id else 0
+            if value != full_open_value:
+                self._full_open_report_after[number_entity_id] = None
+            elif number_entity_id in self._full_open_report_after and self._full_open_report_after[number_entity_id] is None:
+                self._full_open_report_after[number_entity_id] = dt_util.utcnow().timestamp()
+        await super().send_value_to_number(number_entity_id, value)
 
     async def send_percent_open(self, fixed_value: int = None, cause: ValveCommandCause = ValveCommandCause.REGULATION):
         """Send the percent open to the underlying valve"""

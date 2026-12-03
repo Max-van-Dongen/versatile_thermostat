@@ -114,13 +114,28 @@ controller checks the reported opening before starting the boiler. A device that
 a requested position immediately provides weaker evidence of mechanical travel than
 a device reporting actual valve position. Verify this timing on your TRVs when commissioning.
 
-From VTherm 10.6.6.post14, full-open pulse mode requires at least one calling
-room with a 100% valve command and fresh reports confirming full opening. This
+Full-open pulse mode requires at least one calling room with a 100% valve
+command and device reports confirming full opening. This
 also applies during SmartPI calibration and when rooms return to ordinary control.
 A partially open room can receive heat alongside a qualifying radiator. When the
 last qualifying radiator loses confirmation, VTherm cancels a pending start or
 requests OFF on reevaluation. A switch or thermostat without valve feedback cannot
 authorize heat on its own in this mode.
+
+On a TRV with paired opening and closing limits, **100% opening and 0% closing**
+sets both the heating and idle positions to fully open. VTherm accepts those
+reported limits while they remain available and valid. Their age alone cannot
+interrupt a heat call or delay the next call from a room parked fully open.
+If VTherm changes either limit away from full open, it needs a new report for
+that limit after commanding it back. A partial, unavailable, assumed or restored
+reading cannot confirm the pair. For a valve with a single position entity,
+the full-open report must be at most 30 minutes old.
+
+These settings describe the commanded endpoints. On SONOFF TRVZB, leave
+the valve's own **Smart Temperature Control** off when using VTherm to set
+the opening. That device mode overrides manual opening control. The valve
+can also move during its automatic maintenance cycle.
+[SONOFF Smart Temperature Control](https://sonoff.tech/en-nl/blogs/news/trvzb-upgrade-smart-temperature-control-for-more-stable-room-temperature) · [TRVZB manual](https://support.sonoff.tech/trvzb-usermanual/)
 
 ### Minimum radiator capacity and helper rooms
 
@@ -150,8 +165,8 @@ To run a 7 kW minimum-output boiler with full-open pulses:
 When the office calls, VTherm first counts the estimated output of the calling
 rooms. If more capacity is needed, it selects the fewest eligible helper rooms
 that reach the minimum, then the combination with the least excess capacity.
-Only selected radiators with both a full-open command and a fresh full-open
-report count toward a normal start. Helpers need a calling room. A helper can
+Only selected radiators with both a full-open command and confirmed full opening
+count toward a normal start. Helpers need a calling room. A helper can
 stop early to allow for the temperature rise the room previously showed after
 the heat call ended. Measured room temperature can coast past its ceiling.
 
@@ -235,8 +250,9 @@ After the final heat call ends the coordinator sends the configured OFF command.
 
 If the bedroom is the only room heating overnight, reaching its cutoff ends the
 boiler call and leaves the bedroom radiator open. The next bedroom call can use the
-same opening. If the last full-open report is more than 30 minutes old, VTherm
-reissues the 100% command and waits for fresh confirmation before starting the boiler.
+same opening. A valid 100% opening and 0% closing pair can qualify immediately.
+For a valve with only one position entity whose last report is more than
+30 minutes old, VTherm reissues the 100% command and waits for confirmation.
 If the kitchen calls while the bedroom is satisfied, VTherm commands the bedroom
 valve closed and the kitchen valve open. It waits for the bedroom to report closed
 and the kitchen to report fully open before starting the boiler. When two rooms are
@@ -266,7 +282,7 @@ return to ordinary coordinated flow.
 On the central boiler binary sensor, inspect `central_boiler_manager.dynamic_flow.pulse`.
 `phase` changes from `coast` to `opening` when a room joins. Compare
 `requested_valves` (rooms selected for pulse heat, including capacity helpers) with `reported_opening` (0 to 1)
-to check valve travel. `parked_valve` identifies the room held open between heat
+to see which requested rooms have confirmed full opening. `parked_valve` identifies the room held open between heat
 calls. In that room the card shows **Holding open** and a 0% pulse request while
 the thermostat valve command can remain at 100%. On a handoff, `closing_parked_valve`
 identifies the row marked **Closing**. The pulse water request stays at zero while
@@ -310,8 +326,8 @@ still need heat or its valve position conflicts with its command,
 For a kitchen target of 17.0 C with the default comfort band, a stable 17.2 C
 kitchen should request 0% pulse heat even if SmartPI still calculates a small heat
 demand. As it cools towards 16.9 C, the coordinator can request a new pulse. A
-closed valve whose last position report is old may be asked to open. A fresh full-open report
-from a participating radiator is required before the pulse can start the boiler.
+closed valve whose last position report is old may be asked to open. A calling
+room must confirm full opening before the pulse can start the boiler.
 
 ## Heat units and learning
 
