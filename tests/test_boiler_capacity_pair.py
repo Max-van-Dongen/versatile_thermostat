@@ -197,7 +197,9 @@ async def test_deepening_deficit_keeps_the_existing_helper_opening_deadline(hass
         freezer.tick(timedelta(seconds=1))
         await evaluate(hass, manager)
         assert office.valve_open_percent == 100
-        assert living.valve_open_percent == kitchen.valve_open_percent == 0
+        # The timed-out living room closes. The undersized rescue can use
+        # the remaining kitchen radiator without counting its unconfirmed watts.
+        assert living.valve_open_percent == 0 and kitchen.valve_open_percent == 100
         timer.assert_not_called()
         living.boiler_pulse_valve_feedback = 0.0
         await evaluate(hass, manager)

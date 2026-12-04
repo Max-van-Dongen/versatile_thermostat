@@ -54,6 +54,17 @@ def test_separate_helper_ceiling_at_17_and_predicted_18_degree_peak():
         assert not reached.permits(initial.confirmed)
 
 
+def test_helper_cutoff_rechecks_latest_temperature_and_requires_a_valid_forecast():
+    kitchen = room("kitchen", 3740, current=17.5, target=17, helper=1, rise=.3)
+    assert kitchen.helper_cutoff == pytest.approx(17.7)
+    for latest, eligible in [(17.69, True), (17.7, False), (17.8, False), (None, False), (float("nan"), False)]:
+        assert kitchen.can_assist_at(latest) is eligible
+        assert replace(kitchen, current=latest).can_assist() is eligible
+    for invalid in [replace(kitchen, residual_rise=float("nan")), replace(kitchen, helper_allowance=None)]:
+        assert invalid.helper_cutoff is None
+        assert not invalid.can_assist() and not invalid.can_assist_at(16)
+
+
 def test_threshold_does_not_count_an_unrated_passive_room():
     d = plan(CapacityPlanner(), 0, [room("office", 1200), room("living", 0, helper=1)], confirmed={"office", "living"})
     assert d.reason == "waiting_for_capacity"
@@ -61,7 +72,7 @@ def test_threshold_does_not_count_an_unrated_passive_room():
     assert not d.permits(d.confirmed)
 
 
-def test_only_real_continuous_wait_counts_and_timeout_selects_one():
+def test_only_real_continuous_wait_counts_and_timeout_selects_one_caller_plus_its_helper():
     planner = CapacityPlanner()
     rooms = [room("office", 1800), room("bedroom", 1800), room("living", 1000, helper=1)]
     all_open = {r.key for r in rooms}
@@ -69,16 +80,67 @@ def test_only_real_continuous_wait_counts_and_timeout_selects_one():
     plan(planner, 100, rooms, callers=())
     plan(planner, 200, rooms, confirmed=all_open)
     both = {"office", "bedroom"}
-    assert plan(planner, 1999, rooms, callers=both, confirmed=all_open).reason == "waiting_for_capacity"
+    waiting = plan(planner, 1999, rooms, callers=both, confirmed=all_open)
+    assert waiting.reason == "waiting_for_capacity" and not waiting.helpers
+    assert not waiting.permits(all_open)
     at_limit = plan(planner, 2000, rooms, callers=both, confirmed=all_open)
     assert at_limit.reason == "capacity_wait_override"
-    assert at_limit.valves == {"office"} and not at_limit.helpers
+    assert at_limit.valves == {"office", "living"} and at_limit.helpers == {"living"}
     assert not at_limit.permits({"bedroom", "living"}) and at_limit.permits({"office"})
-    assert plan(planner, 2001, rooms, callers=both, confirmed={"office"}, on=True).valves == {"office"}
+    assert plan(planner, 2001, rooms, callers=both, confirmed={"office"}, on=True).valves == {"office", "living"}
     # When a second true caller provides the required wattage, normal operation resumes.
     rooms[1] = room("bedroom", 5200)
     enough = plan(planner, 2002, rooms, callers=both, confirmed=both, on=True)
     assert enough.override_room is None and enough.permits(both)
+
+
+def test_office_and_kitchen_can_heat_at_5754_w_while_living_room_coasts():
+    planner = CapacityPlanner()
+    office = room("office", 1739, current=19.3, target=20.5)
+    kitchen = room("kitchen", 3740, current=17.5, target=17, helper=1, rise=.112)
+    living = room("living", 3740, current=17.7, target=17, helper=1, rise=.564)
+    rooms = [office, kitchen, living]
+    waiting = plan(planner, 0, [replace(office, target=20.3), kitchen, living],
+                   confirmed={"office"}, minimum_w=6500)
+    assert not waiting.helpers and not waiting.permits({"office"})
+    opening = plan(planner, 10, rooms, confirmed={"office"}, minimum_w=6500)
+    assert opening.override_room == "office" and opening.helpers == {"kitchen"}
+    assert opening.valves == {"office", "kitchen"}
+    assert opening.estimated_w == {"office": 1770, "kitchen": 3984, "living": 3965}
+    assert opening.diagnostics["planned_w"] == 5754 and opening.diagnostics["confirmed_w"] == 1770
+    assert opening.permits({"office"}) and not opening.permits({"kitchen", "living"})
+    heating = plan(planner, 20, rooms, confirmed={"office", "kitchen"}, minimum_w=6500, on=True)
+    assert heating.diagnostics["confirmed_w"] == 5754 and heating.permits(heating.confirmed)
+    assert heating.override_room == "office"
+
+    # Forecast residual heat brings the kitchen to 18 even though its sensor still reads below 18.
+    rooms[1] = replace(kitchen, current=17.89)
+    released = plan(planner, 40, rooms, confirmed=heating.confirmed, minimum_w=6500, on=True)
+    assert released.valves == {"office"} and not released.helpers
+    assert released.diagnostics["confirmed_w"] == 1770 and released.permits({"office"})
+    idle = plan(planner, 50, [office, kitchen, living], callers=(), confirmed=heating.confirmed, minimum_w=6500)
+    assert not idle.valves and not idle.permits(heating.confirmed)
+
+
+def test_partial_run_recruits_every_eligible_positive_helper_when_minimum_is_unreachable():
+    planner = CapacityPlanner()
+    rooms = [room("office", 1500, target=22), room("large", 2200, helper=1),
+             room("small", 900, helper=.5), room("unrated", 0, helper=1),
+             room("ordinary", 5000), room("at_limit", 3100, helper=.1, target=20, rise=.1)]
+    both_helpers = {"large", "small"}
+    partial = plan(planner, 0, rooms, confirmed={"large", "small", "ordinary"})
+    assert partial.helpers == both_helpers and partial.valves == {"office"} | both_helpers
+    assert partial.diagnostics["planned_w"] == 4600
+    assert not partial.permits(partial.confirmed) and partial.permits({"office"})
+    # Losing a helper's travel confirmation withdraws only that helper's watts.
+    stalled = plan(planner, 1, rooms, confirmed={"office", "small"})
+    assert stalled.permits(stalled.confirmed) and stalled.diagnostics["confirmed_w"] == 2400
+    after_timeout = plan(planner, 181, rooms, confirmed={"office", "small"}, on=True)
+    assert after_timeout.valves == {"office", "small"} and after_timeout.override_room == "office"
+    assert after_timeout.permits(after_timeout.confirmed)
+    assert plan(planner, 480, rooms, confirmed={"office", "small"}, on=True).helpers == {"small"}
+    retry = plan(planner, 481, rooms, confirmed={"office", "small"}, on=True)
+    assert retry.helpers == both_helpers and retry.permits({"office"})
 
 
 def test_deficit_strictly_greater_than_configured_and_reset_on_demand_end():
@@ -129,6 +191,61 @@ def test_wait_limit_qualifies_solo_but_does_not_cancel_or_restart_group_travel()
     rescue = plan(planner, 180, rooms, confirmed={"office"}, wait_seconds=60)
     assert rescue.override_room == "office" and not rescue.helpers
     assert rescue.permits({"office"}) and not rescue.permits(set())
+
+
+def test_full_group_travel_timeout_keeps_a_working_helper_and_accepts_recovered_capacity():
+    planner = CapacityPlanner()
+    rooms = [room("office", 2000, target=22), room("kitchen", 2800, helper=1), room("living", 2300, helper=1)]
+    open_pair = {"office", "kitchen"}
+    ready = plan(planner, 0, rooms, confirmed=open_pair)
+    assert ready.helpers == {"kitchen", "living"} and not ready.permits(open_pair)
+    assert not plan(planner, 179, rooms, confirmed=open_pair).permits(open_pair)
+    partial = plan(planner, 180, rooms, confirmed=open_pair)
+    assert partial.override_room == "office" and partial.helpers == {"kitchen"}
+    assert partial.permits(open_pair) and partial.diagnostics["confirmed_w"] == 4800
+    still_partial = plan(planner, 190, rooms, confirmed=open_pair, on=True)
+    assert still_partial.valves == open_pair and still_partial.permits(open_pair)
+    # A new genuine call with full opening can restore sufficient normal capacity.
+    rooms.append(room("bedroom", 4300, target=22))
+    confirmed = open_pair | {"bedroom"}
+    normal = plan(planner, 240, rooms, callers={"office", "bedroom"}, confirmed=confirmed, on=True)
+    assert normal.override_room is None and normal.permits(confirmed)
+
+
+@pytest.mark.parametrize(("b_watts", "already_open", "best", "planned_w"), [
+    (2500, {"office"}, {"a", "c"}, 6700),
+    (2600, {"office", "b", "c"}, {"b", "c"}, 6700),
+    (2500, {"office", "b"}, {"b", "c"}, 6600),
+])
+def test_failed_full_group_prioritizes_confirmed_then_planned_partial_watts(b_watts, already_open, best, planned_w):
+    planner = CapacityPlanner()
+    rooms = [room("office", 2000, target=22), room("fit", 5000, helper=1), room("a", 2600, helper=1),
+             room("b", b_watts, helper=1), room("c", 2100, helper=1)]
+    assert plan(planner, 0, rooms, confirmed=already_open).helpers == {"fit"}
+    rescue = plan(planner, 180, rooms, confirmed=already_open)
+    assert rescue.override_room == "office" and rescue.helpers == best
+    assert rescue.diagnostics["planned_w"] == planned_w and rescue.permits(already_open)
+
+
+def test_partial_run_keeps_its_kitchen_open_during_handoff_to_a_new_adequate_group():
+    planner = CapacityPlanner()
+    rooms = [room("office", 1770, target=22), room("kitchen", 3984, helper=1),
+             room("living", 1700, target=19, helper=1)]
+    pair = {"office", "kitchen"}
+    full_group = pair | {"living"}
+    initial = plan(planner, 0, rooms, confirmed=pair, minimum_w=6500)
+    assert initial.override_room == "office" and initial.valves == pair and initial.permits(pair)
+    assert plan(planner, 10, rooms, confirmed=pair, minimum_w=6500, on=True).permits(pair)
+
+    rooms[2] = replace(rooms[2], current=19.5)
+    handoff = plan(planner, 20, rooms, confirmed=pair, minimum_w=6500, on=True)
+    assert handoff.reason == "waiting_for_capacity_valves" and handoff.override_room is None
+    assert handoff.valves == pair and handoff.helpers == {"kitchen"} and not handoff.permits(pair)
+    opening = plan(planner, 21, rooms, confirmed=pair, minimum_w=6500)
+    assert opening.valves == full_group and opening.helpers == {"kitchen", "living"}
+    assert not opening.permits(pair) and not opening.permits({"kitchen", "living"})
+    ready = plan(planner, 50, rooms, confirmed=full_group, minimum_w=6500)
+    assert ready.reason == "capacity_ready" and ready.override_room is None and ready.permits(full_group)
 
 
 @pytest.mark.parametrize("stuck", [False, True])

@@ -186,7 +186,7 @@ async def test_setback_window_preserves_an_already_heating_office(hass, schedule
 
 @pytest.mark.parametrize("pulse_system", [{MINIMUM_CAPACITY: 6500}], indirect=True)
 @pytest.mark.parametrize("guest", ["undersized_guest", "setback_helper"])
-async def test_solo_rescue_does_not_admit_a_disallowed_second_radiator(
+async def test_running_override_accepts_undersized_preheat_and_respects_setback(
     hass, scheduled_rooms, publish, guest,
 ):
     manager, office, kitchen, calls = scheduled_rooms
@@ -200,9 +200,13 @@ async def test_solo_rescue_does_not_admit_a_disallowed_second_radiator(
         await start_office(hass, manager, office, timer)
         await evaluate(hass, manager)
         assert manager.is_on and values(calls, "number.flow")[-1] == 75
-        assert kitchen.valve_open_percent == 0
-        assert 100 not in values(calls, "number.kitchen_opening")
-        assert manager.boiler_flow.pulse.diagnostics["requested_valves"] == [office.entity_id]
+        helping = guest == "undersized_guest"
+        assert kitchen.valve_open_percent == (100 if helping else 0)
+        assert (100 in values(calls, "number.kitchen_opening")) == helping
+        capacity = manager.boiler_flow.pulse.diagnostics["capacity"]
+        assert capacity["override_room"] == office.entity_id
+        assert capacity["helpers"] == ([kitchen.entity_id] if helping else [])
+        assert capacity["planned_w"] < capacity["minimum_w"]
 
 
 @pytest.mark.parametrize("pulse_system", [

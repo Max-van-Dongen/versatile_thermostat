@@ -296,7 +296,7 @@
                     "boiler_pulse_gas_rate_sensor": "Space-heating gas flow rate (alternative to flame sensor)",
                     "boiler_minimum_capacity_w": "Minimum boiler output",
                     "boiler_capacity_override_wait_min": "Maximum wait for radiator capacity",
-                    "boiler_capacity_override_deficit_c": "Room temperature deficit for solo heating",
+                    "boiler_capacity_override_deficit_c": "Room temperature deficit for a capacity override",
                     "boiler_pump_overrun_sec": "Pump overrun after boiler shutdown"
                 },
                 "data_description": {
@@ -308,8 +308,8 @@
                     "boiler_pulse_flame_sensor": "Select a sensor that is on only while the burner fires for space heating. Leave empty if you have only boiler demand, water temperature, or a combined heating and hot-water flame signal.",
                     "boiler_pulse_gas_rate_sensor": "Optional. Select a fast gas-flow signal in m³/h or L/min for the space-heating burner alone. It must promptly report zero when off and exclude tap-water draws. Cumulative gas meters and interval averages cannot identify ignition.",
                     "boiler_minimum_capacity_w": "In full-open pulse mode, wait until calling radiators can absorb this much heat at the planned water temperature. Enter 7000 for a boiler with a 7 kW minimum. Zero disables the capacity check.",
-                    "boiler_capacity_override_wait_min": "When capacity remains below the minimum for this many minutes, allow the waiting room to heat alone.",
-                    "boiler_capacity_override_deficit_c": "Allow an under-capacity room to heat alone when it falls more than this far below its target.",
+                    "boiler_capacity_override_wait_min": "After this wait, the calling room can heat below the minimum with any eligible helpers that add useful radiator output.",
+                    "boiler_capacity_override_deficit_c": "When the room falls more than this far below target, allow heating with the available radiator capacity. Eligible helpers can join the call.",
                     "boiler_pump_overrun_sec": "In full-open pulse mode, retain an open path for the circulation pump for this many seconds after the heating call ends. Zero disables the hold."
                 }
             },
@@ -753,7 +753,7 @@
                     "boiler_pulse_gas_rate_sensor": "Space-heating gas flow rate (alternative to flame sensor)",
                     "boiler_minimum_capacity_w": "Minimum boiler output",
                     "boiler_capacity_override_wait_min": "Maximum wait for radiator capacity",
-                    "boiler_capacity_override_deficit_c": "Room temperature deficit for solo heating",
+                    "boiler_capacity_override_deficit_c": "Room temperature deficit for a capacity override",
                     "boiler_pump_overrun_sec": "Pump overrun after boiler shutdown"
                 },
                 "data_description": {
@@ -765,8 +765,8 @@
                     "boiler_pulse_flame_sensor": "Select a sensor that is on only while the burner fires for space heating. Leave empty if you have only boiler demand, water temperature, or a combined heating and hot-water flame signal.",
                     "boiler_pulse_gas_rate_sensor": "Optional. Select a fast gas-flow signal in m³/h or L/min for the space-heating burner alone. It must promptly report zero when off and exclude tap-water draws. Cumulative gas meters and interval averages cannot identify ignition.",
                     "boiler_minimum_capacity_w": "In full-open pulse mode, wait until calling radiators can absorb this much heat at the planned water temperature. Enter 7000 for a boiler with a 7 kW minimum. Zero disables the capacity check.",
-                    "boiler_capacity_override_wait_min": "When capacity remains below the minimum for this many minutes, allow the waiting room to heat alone.",
-                    "boiler_capacity_override_deficit_c": "Allow an under-capacity room to heat alone when it falls more than this far below its target.",
+                    "boiler_capacity_override_wait_min": "After this wait, the calling room can heat below the minimum with any eligible helpers that add useful radiator output.",
+                    "boiler_capacity_override_deficit_c": "When the room falls more than this far below target, allow heating with the available radiator capacity. Eligible helpers can join the call.",
                     "boiler_pump_overrun_sec": "In full-open pulse mode, retain an open path for the circulation pump for this many seconds after the heating call ends. Zero disables the hold."
                 }
             },

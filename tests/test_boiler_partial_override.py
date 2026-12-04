@@ -1,0 +1,172 @@
+"""Verify boiler writes during an undersized office call with bounded kitchen assistance."""
+
+from datetime import timedelta
+import time
+from unittest.mock import patch
+
+import pytest
+
+from custom_components.versatile_thermostat.boiler_capacity_settings import (
+    MINIMUM_CAPACITY, OVERRIDE_DEFICIT, OVERRIDE_WAIT, PUMP_OVERRUN, RADIATOR_RATING,
+)
+from custom_components.versatile_thermostat.chauffage_schedule import ScheduleHint
+
+from .test_boiler_capacity_pair import evaluate, rooms
+from .test_boiler_pulse_pair import commands, pulse_system
+from .test_central_boiler_startup import MANAGER_MODULE
+
+
+pytestmark = [
+    pytest.mark.freeze_time("2026-12-04 09:00:00"),
+    pytest.mark.parametrize("pulse_system", [{
+        MINIMUM_CAPACITY: 6500, OVERRIDE_WAIT: 30, OVERRIDE_DEFICIT: 1.0, PUMP_OVERRUN: 60,
+    }], indirect=True),
+]
+
+
+@pytest.fixture
+def office_call(rooms):
+    manager, office, kitchen, living, _ = rooms
+    office.target_temperature = 20.5
+    office.current_temperature = 19.3
+    office.entry_infos[RADIATOR_RATING] = 1739
+    kitchen.current_temperature = 17.5
+    living.current_temperature = 17.7
+    kitchen.entry_infos[RADIATOR_RATING] = living.entry_infos[RADIATOR_RATING] = 3740
+    kitchen.prop_algorithm.guards._guard_cut_active = True
+    living.prop_algorithm.guards._guard_cut_active = True
+    scheduler = manager.boiler_flow.pulse.scheduler
+    learned = scheduler.dump_learning()
+    learned["residual"].update({kitchen.entity_id: 0.112, living.entity_id: 0.564})
+    scheduler.restore_learning(learned)
+    return rooms
+
+
+async def test_office_override_admits_only_kitchen_and_needs_the_office_open(hass, office_call):
+    manager, office, kitchen, living, calls = office_call
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        assert office.valve_open_percent == kitchen.valve_open_percent == 100
+        assert living.valve_open_percent == 0
+        status = manager.boiler_flow.pulse.diagnostics["capacity"]
+        assert status["reason"] == "capacity_deficit_override"
+        assert status["override_room"] == office.entity_id
+        assert status["helpers"] == [kitchen.entity_id]
+        assert status["planned_w"] == 5754
+        manager._nb_active_device_number_entity.native_value = 2
+        kitchen.boiler_pulse_valve_feedback = 1.0
+        office.boiler_pulse_valve_feedback = 0.03
+        await manager._keep_alive_boiler(None)
+        assert not timer.called and set(commands(calls)) <= {0}
+
+        office.boiler_pulse_valve_feedback = 1.0
+        kitchen.boiler_pulse_valve_feedback = 0.3
+        # A third, excluded radiator still reporting open prevents ignition.
+        living.boiler_pulse_valve_feedback = 0.2
+        await evaluate(hass, manager)
+        timer.assert_not_called()
+        living.boiler_pulse_valve_feedback = 0.0
+        await evaluate(hass, manager)
+        timer.assert_called_once()
+        # Recheck at the service write even if the helper has since opened.
+        office.boiler_pulse_valve_feedback = 0.99
+        kitchen.boiler_pulse_valve_feedback = 1.0
+        await timer.call_args.args[2](None)
+        assert not manager.is_on and set(commands(calls)) <= {0}
+        office.boiler_pulse_valve_feedback = 1.0
+        kitchen.boiler_pulse_valve_feedback = 0.3
+        await evaluate(hass, manager)
+        await timer.call_args.args[2](None)
+        assert manager.is_on and commands(calls)[-1] == 75
+        assert manager.boiler_flow.pulse.diagnostics["capacity"]["confirmed_w"] == 1770
+        assert manager.boiler_flow.context_for(kitchen)["boiler_active"] is False
+        # Losing the genuine call ends the burner run even with a fully open kitchen.
+        kitchen.boiler_pulse_valve_feedback = 1.0
+        office.hvac_mode = "off"
+        await evaluate(hass, manager)
+        assert not manager.is_on and commands(calls)[-1] == 0
+
+
+@pytest.mark.parametrize("outcome", ["closed", "stuck", "ceiling", "guard", "restart"])
+async def test_kitchen_cutoff_keeps_the_office_running_only_during_safe_valve_travel(
+    hass, office_call, freezer, outcome,
+):
+    manager, office, kitchen, living, calls = office_call
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        office.boiler_pulse_valve_feedback = kitchen.boiler_pulse_valve_feedback = 1.0
+        manager._nb_active_device_number_entity.native_value = 2
+        await evaluate(hass, manager)
+        await timer.call_args.args[2](None)
+        assert manager.is_on and commands(calls)[-1] == 75
+        calls.clear()
+        kitchen.current_temperature = 17.8
+        assert manager.boiler_flow.pulse_permits_heat()
+        assert manager.boiler_flow.context_for(kitchen)["pulse_opening"] == 1.0
+        kitchen.current_temperature = 17.9  # A further 0.112 C would cross its 18 C limit.
+        context = manager.boiler_flow.context_for(kitchen)
+        assert context["pulse_opening"] == 0.0 and context["boiler_active"] is False
+        await evaluate(hass, manager)
+        assert office.valve_open_percent == 100 and kitchen.valve_open_percent == 0
+        assert living.valve_open_percent == 0
+        assert manager.is_on and 0 not in commands(calls)
+        assert timer.call_count == 1
+        if outcome == "closed":
+            kitchen.boiler_pulse_valve_feedback = 0.0
+        elif outcome == "stuck":
+            freezer.tick(timedelta(seconds=181))
+        elif outcome == "guard":
+            kitchen.is_inhibited = True
+        elif outcome == "restart":
+            office.boiler_pulse_valve_feedback = 0.03
+        else:
+            kitchen.current_temperature = 18.0
+        await manager._keep_alive_boiler(None)
+        if outcome == "closed":
+            assert manager.is_on and 0 not in commands(calls)
+        else:
+            assert not manager.is_on and commands(calls)[-1] == 0
+        assert timer.call_count == 1
+        if outcome == "restart":
+            office.boiler_pulse_valve_feedback = 1.0
+            await evaluate(hass, manager)
+            assert timer.call_count == 1
+            kitchen.boiler_pulse_valve_feedback = 0.0
+            await evaluate(hass, manager)
+            assert timer.call_count == 2
+            await timer.call_args.args[2](None)
+            assert manager.is_on and commands(calls)[-1] == 75
+
+
+async def test_scheduled_off_helper_can_wake_without_interrupting_a_running_rescue(hass, office_call):
+    manager, office, kitchen, _, calls = office_call
+    pulse = manager.boiler_flow.pulse
+    kitchen.hvac_mode = "off"
+    kitchen.hvac_modes = ["heat", "off"]
+    hint = ScheduleHint("preheat", 18.0, time.time() + 1800, "sensor.kitchen_next", "heat")
+    hint_module = "custom_components.versatile_thermostat.feature_boiler_pulse.schedule_hint"
+    with (
+        patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer,
+        patch(hint_module, side_effect=lambda _, zone, now: hint if zone is kitchen else None),
+        patch.object(pulse.wake, "eligible", side_effect=lambda zone, offer: zone is kitchen and offer == hint),
+        patch.object(pulse.wake, "sync") as wake,
+        patch.object(kitchen, "async_control_heating"),  # The device stays Off until its wake is acknowledged.
+    ):
+        await evaluate(hass, manager)
+        assert not pulse.diagnostics["capacity"]["helpers"]
+        office.boiler_pulse_valve_feedback = 1.0
+        manager._nb_active_device_number_entity.native_value = 1
+        await evaluate(hass, manager)
+        timer.assert_called_once()
+        await timer.call_args.args[2](None)
+        calls.clear()
+        # Mode change is still pending. Its fully closed radiator adds zero watts.
+        await evaluate(hass, manager)
+        status = pulse.diagnostics["capacity"]
+        assert status["helpers"] == [kitchen.entity_id]
+        assert status["confirmed_w"] == 1770
+        assert wake.call_args.args[1] == {kitchen.entity_id: hint}
+        await manager._keep_alive_boiler(None)
+        assert manager.is_on and 0 not in commands(calls)
+        assert kitchen.valve_open_percent == 0
+        assert timer.call_count == 1

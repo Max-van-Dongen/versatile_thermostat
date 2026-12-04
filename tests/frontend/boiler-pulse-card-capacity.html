@@ -11,14 +11,14 @@
   }
   function testCapacity() {
     const card = document.querySelector("vtherm-boiler-pulse-card");
-    const boiler = "binary_sensor.boiler", office = "climate.office", kitchen = "climate.kitchen";
+    const boiler = "binary_sensor.boiler", office = "climate.office", kitchen = "climate.kitchen", bedroom = "climate.bedroom";
     card.setConfig({entity: boiler});
     const climate = {state: "heat", attributes: {current_temperature: 17, temperature: 17}};
     const base = {minimum_w: 7000, planned_w: 7200, confirmed_w: 2500, helpers: [kitchen],
       callers: [office], estimated_w: {[office]: 2500, [kitchen]: 4700}, helper_ceiling_c: {[kitchen]: 18}};
     function render(pulse) {
-      card.hass = {states: {[office]: climate, [kitchen]: climate,
-        [boiler]: {state: "off", attributes: {central_boiler_manager: {is_on: false, dynamic_flow: {pulse}}}}}};
+      card.hass = {states: {[office]: climate, [kitchen]: climate, [bedroom]: climate,
+        [boiler]: {state: "off", attributes: {central_boiler_manager: {is_on: false, dynamic_flow: {reason: pulse.reason, pulse}}}}}};
     }
     const root = card.shadowRoot;
     const room = id => root.querySelector('details[data-key="' + id + '"]');
@@ -34,6 +34,27 @@
     check(room(office).querySelector(".badge").textContent === "Single-room override", "Missing override room");
     check(root.querySelector(".capacity .decision").textContent.includes("after waiting"), "Missing override cause");
     check(root.querySelector(".capacity progress") === bar, "Capacity update replaced the original meter");
+
+    const partial = {...base, callers: [office, bedroom], override_room: office, planned_w: 5300,
+      estimated_w: {[office]: 2500, [kitchen]: 2800}};
+    for (const [reason, cause] of [["capacity_deficit_override", "for temperature deficit"], ["capacity_wait_override", "after waiting"]]) {
+      render({reason, capacity: {...partial, reason}, requested_valves: [office, kitchen],
+        reported_opening: {[office]: 1, [kitchen]: 0.1}, schedule: {[office]: {decision: "ordinary_heat_request"}}});
+      const description = "Partial-capacity override " + cause;
+      check(root.querySelector(".capacity .decision").textContent === description, "Missing partial override cause");
+      check(room(office).querySelector(".badge").textContent === "Assisted override", "Incorrect caller role");
+      check(room(office).querySelector(".decision").textContent === description, "Caller lost its override reason");
+      check(room(kitchen).querySelector(".badge").textContent === "Opening to help", "Unconfirmed helper counted as open");
+      check(room(bedroom).querySelector(".badge").textContent === "Waiting for override to finish", "Incorrect waiting caller");
+      check(bar.value === 2500 && bar.max === 7000, "Helper travel counted as confirmed watts");
+      check(!/single-room override|solo run/i.test(root.textContent), "Assisted run described as solo");
+      const facts = room("system").querySelector(".facts").textContent;
+      check(facts.includes("Flow decision" + description) && facts.includes("Pulse decision" + description), "Incorrect boiler explanation");
+      render({reason, capacity: {...partial, reason, confirmed_w: 5300},
+        requested_valves: [office, kitchen], reported_opening: {[office]: 1, [kitchen]: 1}});
+      check(room(kitchen).querySelector(".badge").textContent === "Helping", "Full-open helper lost its role");
+      check(bar.value === 5300 && bar.max === 7000, "Partial coverage shown as meeting the minimum");
+    }
 
     render({requested_valves: [], pump_overrun: {configured_sec: 60, active: true, remaining_sec: 24, held_valve: office}});
     check(root.querySelector(".status-line").textContent.includes("Pump overrun 24 s"), "Missing pump timer");

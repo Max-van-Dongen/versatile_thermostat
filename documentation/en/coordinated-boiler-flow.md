@@ -159,7 +159,7 @@ To run a 7 kW minimum-output boiler with full-open pulses:
    an allowance of 1°C gives an 18°C helper ceiling. This setting is independent
    of the normal pulse comfort band.
 5. Set the **Maximum wait for radiator capacity**, **Room temperature deficit
-   for solo heating**, and **Pump overrun after boiler shutdown**. Defaults are
+   for a capacity override**, and **Pump overrun after boiler shutdown**. Defaults are
    30 minutes, 1°C and 60 seconds respectively.
 
 When the office calls, VTherm first counts the estimated output of the calling
@@ -178,17 +178,25 @@ estimate. Actual output depends on the water temperatures and flow through
 each radiator.
 
 If confirmed capacity falls short, the boiler waits. With the default settings,
-a calling room qualifies for a solo run when it has waited 30 minutes or falls
+a calling room qualifies for an override when it has waited 30 minutes or falls
 more than 1°C below target. If eligible radiators together can meet the minimum,
 VTherm requests the smallest suitable group and allows up to three minutes for
 its valves to open. Heating can start as soon as enough full-open capacity is
 confirmed. If the attempt falls short or no eligible group can reach the
-minimum, the qualifying room can heat alone. For that solo run, VTherm waits for
-the caller to report fully open and the other rooms to report closed. The
-central demand sensors must still be available. That single-room run can then
-proceed below both the capacity minimum and the usual active-device or power
-thresholds. A new combination with enough capacity can take over once its valves
-are confirmed.
+minimum, VTherm can start the override once the qualifying caller confirms
+fully open and unrelated rooms confirm closed. Starting with **10.6.6.post23**,
+eligible helpers can add partial capacity to this run. For example, a 1,770 W
+office and a 3,984 W kitchen can run together at 5,754 W against a 6,500 W
+minimum. The kitchen opens fully and contributes to the confirmed watts once
+it reports fully open. The office can run alone if no helper qualifies.
+The central demand sensors must still be available. An override can proceed
+below the usual active-device or power thresholds. A helper cannot start or
+extend a run after the qualifying caller finishes.
+
+Each helper closes at its predicted cutoff. During the same running override,
+the caller can continue while the helper valve travels closed. If the helper
+reaches its configured ceiling, loses eligibility for safe circulation, or
+fails to confirm closure within three minutes, heating waits for closure.
 
 When VTherm sends OFF successfully, pump overrun keeps a radiator available
 for circulation for the configured interval. This also applies to full-open
@@ -201,8 +209,8 @@ alone does not move the valve. The parked office requests zero boiler heat.
 In the diagnostics card, **Estimated open radiator capacity** compares the
 selected, confirmed-open watts with the boiler minimum. **Planned radiator
 capacity** includes selected valves still travelling. Expand a room to see its
-full-open estimate, helper ceiling and waiting time when available. A solo
-override shows whether time or temperature qualified the room. **Pump flow
+full-open estimate, helper ceiling and waiting time when available. A partial
+capacity override identifies the caller and selected helpers. **Pump flow
 path** identifies the radiator held for circulation after shutdown.
 
 ### Sharing a run with a Chauffage schedule
@@ -230,10 +238,10 @@ you want to participate.
   22:00 setback, this applies from 21:30. A room already receiving heat can
   finish its current call.
 
-During a single-room override, an upcoming room can help form a group that
-meets the minimum radiator capacity. The coordinator waits for full-open
-confirmation before firing for the group. If their combined output is still
-too low, the single-room override continues. Pump overrun still applies.
+During an active override, an upcoming room can contribute partial capacity
+within its scheduled target. If a new group can meet the minimum, the
+coordinator checks full-open capacity before starting its normal group run.
+Pump overrun still applies.
 
 The boiler pulse diagnostics card shows the upcoming change and the scheduled
 target. Pausing Chauffage or activating a manual override returns that room to

@@ -10,6 +10,7 @@ from .boiler_capacity_settings import (
     DEFAULT_HELPER_ALLOWANCE, HELPER_ALLOWANCE, HELPER_ENABLED, RADIATOR_RATING,
 )
 from .boiler_flow import finite
+from .boiler_pulse import OPEN_TIMEOUT
 
 ROOM_TEMPERATURE_TIMEOUT_SEC = 24 * 60 * 60
 
@@ -52,6 +53,7 @@ class BoilerCapacityControl:
         self.decision = None
         self.native = set()
         self.closing_helpers = set()
+        self._partial_close_until = {}
         self.waiting_targets = {}
 
     def reset(self):
@@ -71,6 +73,7 @@ class BoilerCapacityControl:
             }
             self.planner.retain_callers(self.waiting_targets)
         self.native.clear()
+        self._partial_close_until.clear()
         self.rooms.clear()
         if self.decision:
             self.closing_helpers.update(self.decision.helpers)
@@ -114,14 +117,21 @@ class BoilerCapacityControl:
         self.waiting_targets = {key: self.rooms[key].target for key in self.decision.callers}
         if previous:
             self.closing_helpers.update(previous.helpers - self.decision.valves)
+        if boiler_on and previous and previous.override_room and previous.override_room == self.decision.override_room:
+            for key in previous.helpers - self.decision.valves:
+                self._partial_close_until[key] = now + OPEN_TIMEOUT
+        else:
+            self._partial_close_until.clear()
         self.closing_helpers.difference_update(self.decision.valves)
         self.closing_helpers = {zone.entity_id for zone in zones if zone.entity_id in self.closing_helpers
                                 and not self._closed_for_override(zone)}
+        self._partial_close_until = {key: until for key, until in self._partial_close_until.items()
+                                     if key in self.closing_helpers and now < until}
         return self.decision
 
-    def permits(self, zones, schedule_ok=None):
+    def permits(self, zones, schedule_ok=None, *, boiler_on=False):
         decision = self.decision
-        if decision is None or self.closing_helpers:
+        if decision is None or (self.closing_helpers and not (boiler_on and decision.override_room)):
             return False
         now_wall = time.time()
         confirmed = set()
@@ -130,13 +140,25 @@ class BoilerCapacityControl:
             key = zone.entity_id
             if key not in decision.valves:
                 if decision.override_room is not None and not self._closed_for_override(zone):
-                    return False
+                    if not (boiler_on and self._can_finish_closing(zone, now_wall, schedule_ok)):
+                        return False
+                if key in self.closing_helpers:
+                    checked.add(key)
+                continue
+            optional = decision.override_room is not None and key in decision.helpers
+            if optional and self._closed_for_override(zone):
+                # This helper adds no heat or capacity yet (including a scheduled Off room waking).
+                checked.add(key)
                 continue
             if schedule_ok is not None and not schedule_ok(zone):
                 return False
             planned = self.rooms[key]
-            if (not available_room(zone, now_wall) or finite(zone.current_temperature) != planned.current
-                    or finite(zone.target_temperature) != planned.target):
+            if not available_room(zone, now_wall) or finite(zone.target_temperature) != planned.target:
+                return False
+            if optional:
+                if not planned.can_assist_at(zone.current_temperature):
+                    return False
+            elif finite(zone.current_temperature) != planned.current:
                 return False
             if key in self.native and (getattr(zone, "is_device_active", False) is not True
                                        or getattr(zone, "_pulse_command_applied", False) is True):
@@ -155,12 +177,21 @@ class BoilerCapacityControl:
             checked.add(key)
             if full_open(zone, getattr(zone, "boiler_pulse_valve_feedback", None)):
                 confirmed.add(key)
-        return decision.valves <= checked and decision.permits(confirmed)
+        return (decision.valves | self.closing_helpers) <= checked and decision.permits(confirmed)
+
+    def _can_finish_closing(self, zone, now_wall, schedule_ok):
+        """Allow normal valve travel during the same running override below the room ceiling."""
+        key = zone.entity_id
+        room = self.rooms.get(key)
+        return (key in self._partial_close_until and time.monotonic() < self._partial_close_until[key]
+                and room is not None and room.helper_ceiling is not None
+                and available_room(zone, now_wall) and finite(zone.target_temperature) == room.target
+                and finite(zone.current_temperature) < room.helper_ceiling - 1e-6
+                and (schedule_ok is None or schedule_ok(zone)))
 
     @staticmethod
     def _closed_for_override(zone):
-        # A stale full-open helper, a partially open native room and a newly
-        # commanded opening must not turn a single-radiator rescue into a group run.
+        # An unrelated valve must confirm closed before an override can start.
         command = getattr(zone, "valve_open_percent", None)
         if command is None:
             position = getattr(zone, "boiler_pulse_valve_feedback", None)

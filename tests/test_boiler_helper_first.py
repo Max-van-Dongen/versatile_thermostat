@@ -61,18 +61,21 @@ async def test_cold_office_opens_eligible_helpers_before_first_ignition(hass, co
         if stuck:
             freezer.tick(timedelta(seconds=1))
             await evaluate(hass, manager)
-            for name in ("kitchen", "living"):
-                assert values(calls, f"number.{name}_opening") == [100, 0]
+            assert values(calls, "number.kitchen_opening") == [100]
+            assert values(calls, "number.living_opening") == [100, 0]
             assert office.valve_open_percent == 100
-            # A late full-open report from the cancelled group must not fire the boiler.
+            # A late full-open report from the cancelled living room cannot authorize heat.
             living.boiler_pulse_valve_feedback = 1.0
             await evaluate(hass, manager)
-            kitchen.boiler_pulse_valve_feedback = 0.0
             living.boiler_pulse_valve_feedback = 0.03
             await manager._keep_alive_boiler(None)
             assert set(values(calls, "number.flow")) <= {0}
             timer.assert_not_called()
             living.boiler_pulse_valve_feedback = 0.0
+            office.boiler_pulse_valve_feedback = 0.99
+            await evaluate(hass, manager)
+            timer.assert_not_called()
+            office.boiler_pulse_valve_feedback = 1.0
         else:
             living.boiler_pulse_valve_feedback = 1.0
         await evaluate(hass, manager)
@@ -81,7 +84,8 @@ async def test_cold_office_opens_eligible_helpers_before_first_ignition(hass, co
         assert manager.is_on and values(calls, "number.flow")[-1] == 75
         decision = manager.boiler_flow.pulse.diagnostics["capacity"]
         if stuck:
-            assert decision["helpers"] == [] and decision["override_room"] == office.entity_id
+            assert decision["helpers"] == [kitchen.entity_id] and decision["override_room"] == office.entity_id
+            assert 1793 < decision["confirmed_w"] < 6500
         else:
             assert set(decision["helpers"]) == {kitchen.entity_id, living.entity_id}
             assert decision["override_room"] is None and decision["confirmed_w"] >= 6500
@@ -104,16 +108,27 @@ async def test_confirmation_lost_during_ignition_delay_does_not_extend_helper_tr
         await evaluate(hass, manager)
         assert not manager.is_on and set(values(calls, "number.flow")) <= {0}
         assert office.valve_open_percent == 100
-        assert kitchen.valve_open_percent == living.valve_open_percent == 0
+        # A failed group retains the confirmed kitchen load. A late echo
+        # from the withdrawn living room cannot complete the original trial.
+        assert kitchen.valve_open_percent == 100 and living.valve_open_percent == 0
+        assert manager.boiler_flow.pulse.diagnostics["capacity"]["helpers"] == [kitchen.entity_id]
+        living.boiler_pulse_valve_feedback = 1.0
+        await evaluate(hass, manager)
+        assert timer.call_count == 1
+        living.boiler_pulse_valve_feedback = 0.0
+        await evaluate(hass, manager)
+        assert timer.call_count == 2
+        await timer.call_args.args[2](None)
+        assert manager.is_on and values(calls, "number.flow")[-1] == 75
 
 
-async def test_no_helper_combination_at_allowed_temperatures_runs_cold_office_immediately(hass, cold_office):
+async def test_insufficient_helper_capacity_assists_cold_office_without_delaying_ignition(hass, cold_office):
     manager, office, kitchen, living, calls = cold_office
     living.current_temperature = 18
     with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
         await evaluate(hass, manager)
         assert office.valve_open_percent == 100
-        assert kitchen.valve_open_percent == living.valve_open_percent == 0
+        assert kitchen.valve_open_percent == 100 and living.valve_open_percent == 0
         office.boiler_pulse_valve_feedback = 1.0
         manager._nb_active_device_number_entity.native_value = 1
         await evaluate(hass, manager)

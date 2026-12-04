@@ -395,7 +395,7 @@ class PulseRuntime:
         return offers, active_anchors if running else anchors & self._handoff_anchors
 
     def _apply_capacity(self, now_wall, zones, inputs, native, offers, anchors):
-        """Select an adequate radiator group or continue an exclusive solo run."""
+        """Select a normal capacity group or assist a qualifying override caller."""
         previous = self.capacity.decision
         base = self.decision
         load_inputs = []
@@ -419,22 +419,22 @@ class PulseRuntime:
             # its adequate replacement group. Keep only this same offer
             # and genuine caller through valve travel and the start delay.
             self._handoff_hints = {key: offers[key] for key in selected}
-            if self.boiler_on and previous and previous.override_room and not cap.helpers:
+            if self.boiler_on and previous and previous.override_room:
                 self._handoff_hints = offers.copy()
             self._handoff_anchors.update(anchors & cap.callers)
         self._preheaters = {key: offers[key] for key in selected}
-        ready = self.capacity.permits(zones, self._schedule_allows)
+        ready = self.capacity.permits(zones, self._schedule_allows, boiler_on=self.boiler_on)
         if self.boiler_on and ready and not cap.override_room:
             self._preheaters.update(offers)
         for key in cap.helpers:
             room = self.capacity.rooms[key]
-            self._passive_helper_limits[key] = room.helper_ceiling - max(0, room.residual_rise)
+            self._passive_helper_limits[key] = room.helper_cutoff
         self.decision = replace(
             base, valves=cap.valves, call_for_heat=ready,
             flow_temperature=self.flow.settings.maximum if ready else 0,
             phase=("recovery" if base.recovery_zones & cap.valves else "heating") if ready else
                   ("opening" if cap.valves else base.phase),
-            reason=("waiting_for_helper_to_close" if self.capacity.closing_helpers and cap.callers
+            reason=("waiting_for_helper_to_close" if not ready and self.capacity.closing_helpers and cap.callers
                     else cap.reason if cap.callers else base.reason),
             recovery_zones=base.recovery_zones & cap.valves,
             parked_valve=None if cap.valves else base.parked_valve,
@@ -596,7 +596,7 @@ class PulseRuntime:
             self._closing_parked_valve = None
 
     def demand_permitted(self, raw_demand):
-        """Only an isolated single-room rescue can supersede ordinary demand thresholds."""
+        """A qualifying override caller can supersede ordinary demand thresholds."""
         decision = self.capacity.decision if self.capacity else None
         rescue = decision is not None and decision.override_room is not None
         return raw_demand is not None and bool(raw_demand or rescue) and self.permits_heat()
@@ -669,7 +669,7 @@ class PulseRuntime:
             return False
         zones = self.flow._zones()
         if self.capacity:
-            return self.capacity.permits(zones, self._schedule_allows)
+            return self.capacity.permits(zones, self._schedule_allows, boiler_on=self.boiler_on)
         if self.decision is None:
             return (self.scheduler.parked_valve is None and not self._awaiting_handover
                     and bool(self._native_loads(zones, all_rooms=True)))
@@ -696,7 +696,15 @@ class PulseRuntime:
     def context_for(self, zone, context):
         key = zone.entity_id
         opening = self.openings.get(key)
-        if key in self._preheaters and not self._schedule_allows(zone):
+        selected = self.capacity.decision if self.capacity else None
+        if opening and selected and selected.override_room and key in selected.helpers:
+            # A local update can precede the next plan. Only lend heat while
+            # this helper's current schedule, target and temperature allow it.
+            room = self.capacity.rooms[key]
+            if (not available_room(zone, time.time()) or finite(zone.target_temperature) != room.target
+                    or not room.can_assist_at(zone.current_temperature) or not self._schedule_allows(zone)):
+                opening = 0.0
+        elif key in self._preheaters and not self._schedule_allows(zone):
             opening = 0.0
         if opening is None and self.wake.owns(key):
             # A Heat service can race a cancellation or invalid observation.
@@ -708,7 +716,7 @@ class PulseRuntime:
             # before the coordinator has released its previous opening.
             return {**context, "boiler_active": False, "learning_allowed": False} if context else None
         if self.capacity:
-            delivered = bool(self.decision and self.decision.call_for_heat and key in self.decision.valves
+            delivered = bool(opening != 0.0 and self.decision and self.decision.call_for_heat and key in self.decision.valves
                              and full_open(zone, getattr(zone, "boiler_pulse_valve_feedback", None)))
             # Native SmartPI may still learn cooling at a settled, idle
             # reference. Suppress heat attribution from another room's run.

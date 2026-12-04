@@ -31,8 +31,8 @@ const REASONS = {
   waiting_for_capacity: "Waiting for enough radiator capacity",
   waiting_for_capacity_valves: "Waiting for full-open valve reports",
   capacity_ready: "Minimum radiator capacity confirmed",
-  capacity_wait_override: "Single-room override after waiting",
-  capacity_deficit_override: "Single-room override for temperature deficit",
+  capacity_wait_override: "Override after waiting",
+  capacity_deficit_override: "Override for temperature deficit",
   room_comfort: "Rooms are within their bands",
   room_measurement_stale: "Room temperature report is stale",
   room_measurement_unavailable: "Room temperature unavailable",
@@ -59,6 +59,14 @@ const array = val => Array.isArray(val) ? val : [];
 const localTemp = (value, suffix = "°C") => unit(value, suffix);
 const has = (obj, key) => Object.hasOwn(obj || {}, key);
 const relativeName = id => (id || "").split(".").pop().replaceAll("_", " ");
+
+function capacityReason(reason, capacity) {
+  if (!capacity?.override_room || !["capacity_wait_override", "capacity_deficit_override"].includes(reason)) {
+    return readable(reason);
+  }
+  const type = array(capacity.helpers).length ? "Partial-capacity override" : "Single-room override";
+  return type + (reason === "capacity_wait_override" ? " after waiting" : " for temperature deficit");
+}
 
 function node(tag, cls, content) {
   const element = document.createElement(tag);
@@ -152,7 +160,9 @@ function roomStatus(id, pulse, climate) {
   if (pulse.closing_parked_valve === id) return ["Closing", "warn"];
   if (has(pulse.excluded_zones, id)) return ["Excluded", "warn"];
   const capacity = pulse.capacity;
-  if (capacity?.override_room === id) return ["Single-room override", "warn"];
+  if (capacity?.override_room === id) {
+    return [array(capacity.helpers).length ? "Assisted override" : "Single-room override", "warn"];
+  }
   const schedule = pulse.schedule?.[id];
   if (schedule?.decision === "scheduled_preheat") {
     return pulse.reported_opening?.[id] === 1 ? ["Preheating", "hot"] : ["Opening to preheat", "warn"];
@@ -162,7 +172,7 @@ function roomStatus(id, pulse, climate) {
     return pulse.reported_opening?.[id] === 1 ? ["Helping", "hot"] : ["Opening to help", "warn"];
   }
   if (array(capacity?.callers).includes(id)) {
-    if (capacity.override_room) return ["Waiting for solo run to finish", "warn"];
+    if (capacity.override_room && !array(pulse.requested_valves).includes(id)) return ["Waiting for override to finish", "warn"];
     if (capacity.reason === "waiting_for_capacity") return ["Waiting for capacity", "warn"];
   }
   if (has(pulse.native_zones, id)) return ["Native control", "cool"];
@@ -191,7 +201,7 @@ function capacitySummary(capacity) {
   if (confirmed !== null) bar.value = Math.max(0, confirmed);
   bar.setAttribute("aria-label", "Estimated open radiator capacity");
   bar.setAttribute("aria-valuetext", unit(confirmed, " W", 0) + " of " + unit(minimum, " W", 0));
-  block.append(bar, node("div", "decision", readable(capacity.reason)));
+  block.append(bar, node("div", "decision", capacityReason(capacity.reason, capacity)));
   return block;
 }
 
@@ -442,16 +452,17 @@ class BoilerPulseCard extends HTMLElement {
       document.createTextNode(" / " + localTemp(target, storeUnit) + " target")),
       node("span", "", "Demand " + unit(rawDemand, "%")),
       node("span", "", request === null ? "Valve command " + unit(a.valve_open_percent, "%") : "Pulse request " + unit(request, "%"))));
-    const capacityRole = array(capacity.helpers).includes(id) ? "Providing radiator capacity for another room" :
-      capacity.override_room === id ? readable(capacity.reason) : null;
+    const capacityRole = array(capacity.helpers).includes(id)
+      ? (reported === 1 ? "Providing radiator capacity for another room" : "Requested to add radiator capacity")
+      : capacity.override_room === id ? capacity.reason : null;
     const why = pulse.excluded_zones?.[id] || (pulse.blocking_zone === id ? pulse.reason : null) ||
       (schedule.decision === "preheat_unavailable" && pulse.native_zones?.[id]) ||
-      schedule.decision || capacityRole || pulse.native_zones?.[id] || decision.reason;
+      (capacity.override_room === id && capacityRole) || schedule.decision || capacityRole || pulse.native_zones?.[id] || decision.reason;
     if (why) {
       const limit = number(pulse.room_temperature_timeout_sec);
       const reason = why === "room_measurement_stale" && limit !== null
         ? "Room temperature report is older than " + unit(limit / 3600, " h")
-        : readable(why);
+        : capacityReason(why, capacity);
       header.append(node("p", "decision", reason));
     }
     const details = section(id, header);
@@ -508,10 +519,10 @@ class BoilerPulseCard extends HTMLElement {
     const details = section("system", node("span", "", "Boiler diagnostics"), facts([
       ["Flow control", flow.enabled === true ? "Enabled" : flow.enabled === false ? "Disabled" : UNAVAILABLE],
       ["Flow permits heating", flag(flow.can_heat)],
-      ["Flow decision", readable(flow.reason)], ["Pulse decision", readable(pulse.reason)],
+      ["Flow decision", capacityReason(flow.reason, pulse.capacity)], ["Pulse decision", capacityReason(pulse.reason, pulse.capacity)],
       ...(number(pulse.capacity?.minimum_w) > 0 ? [
         ["Planned radiator capacity", unit(pulse.capacity.planned_w, " W", 0)],
-        ["Solo override wait / deficit", minutes(pulse.capacity.wait_seconds) + " / " + localTemp(pulse.capacity.deficit_c)],
+        ["Override wait / deficit", minutes(pulse.capacity.wait_seconds) + " / " + localTemp(pulse.capacity.deficit_c)],
       ] : []),
       ...(pulse.pump_overrun ? [["Configured pump overrun", unit(pulse.pump_overrun.configured_sec, " s", 0)]] : []),
       ["Pulse water request", localTemp(pulse.requested_flow)],

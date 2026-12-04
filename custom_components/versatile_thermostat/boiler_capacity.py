@@ -36,10 +36,21 @@ class CapacityRoom:
             return None
         return target + allowance
 
+    @property
+    def helper_cutoff(self):
+        """Stop optional heat early enough to allow for predicted residual warming."""
+        ceiling, rise = self.helper_ceiling, finite(self.residual_rise)
+        if ceiling is None or rise is None:
+            return None
+        return ceiling - max(0, rise)
+
+    def can_assist_at(self, current):
+        """Check the latest room temperature against this plan's helper cutoff."""
+        cutoff, current = self.helper_cutoff, finite(current)
+        return cutoff is not None and current is not None and current < cutoff - 1e-6
+
     def can_assist(self):
-        ceiling, current, rise = self.helper_ceiling, finite(self.current), finite(self.residual_rise)
-        return (ceiling is not None and current is not None and rise is not None
-                and current < ceiling - max(0, rise) - 1e-6)
+        return self.can_assist_at(self.current)
 
 
 @lru_cache(maxsize=32)
@@ -97,6 +108,55 @@ def _choose_helpers(shortfall, candidates):
         if work >= 200_000 or len(prefixes) > 32768:
             break
     return frozenset(best[1])
+
+
+def _fit_below(shortfall, candidates):
+    """Choose the greatest wattage strictly below the gap, within a bounded search."""
+    fitting = [(key, watts) for key, watts in candidates if watts < shortfall]
+    if not fitting or sum(watts for _, watts in fitting) < shortfall:
+        return frozenset(key for key, _ in fitting)
+
+    # Keep one predecessor per reachable wattage, preserving input preference
+    # between equivalent combinations.
+    paths = {0: None}
+    work = 0
+    for key, watts in fitting:
+        work += len(paths)
+        if work > 200_000 or len(paths) > 32768:
+            break
+        for subtotal in tuple(paths):
+            total = subtotal + watts
+            if total < shortfall and total not in paths:
+                paths[total] = (subtotal, key)
+        if shortfall - 1 in paths:
+            break
+    best = max(paths)
+    remaining = shortfall - best
+    chosen = set()
+    while best:
+        best, key = paths[best]
+        chosen.add(key)
+    # If an exceptionally large installation reached the search budget,
+    # use any remaining helpers that still fit without reviving the full offer.
+    for key, watts in fitting:
+        if key not in chosen and watts < remaining:
+            chosen.add(key)
+            remaining -= watts
+    return frozenset(chosen)
+
+
+@lru_cache(maxsize=32)
+def _partial_helpers(shortfall, candidates, confirmed, retained):
+    """Keep proven partial capacity first, then add all useful available capacity."""
+    if sum(watts for _, watts in candidates) < shortfall:
+        return frozenset(key for key, _ in candidates)
+    # A full group failed to confirm. Preserve proven flow and avoid issuing
+    # that same failed group another command. Prefer a retained valve on ties.
+    ordered = sorted(candidates, key=lambda item: (item[0] not in retained, -item[1], item[0]))
+    proven = _fit_below(shortfall, ((key, watts) for key, watts in ordered if key in confirmed))
+    remaining = shortfall - sum(watts for key, watts in ordered if key in proven)
+    additional = _fit_below(remaining, ((key, watts) for key, watts in ordered if key not in confirmed))
+    return proven | additional
 
 
 @dataclass(frozen=True)
@@ -201,6 +261,7 @@ class CapacityPlanner:
         previous = self._decision
         if callers.isdisjoint(self._waiting_since):
             self._group_opening = None
+            self._opening_since.clear()
         self._waiting_since = {key: self._waiting_since.get(key, now) for key in callers}
         if previous and boiler_on and previous.permits(confirmed):
             for key in callers & previous.valves & confirmed:
@@ -264,8 +325,8 @@ class CapacityPlanner:
             if self._solo.try_new_group(now, offer, boiler_on):
                 reason = "waiting_for_capacity_valves"
                 if boiler_on:
-                    selected = frozenset([self._solo.room])
-                    helpers = frozenset()
+                    helpers = helpers & previous.helpers if previous else frozenset()
+                    selected = helpers.union([self._solo.room])
             else:
                 override, reason = self._solo.room, self._solo.reason
         elif callers and not enough_open:
@@ -290,8 +351,9 @@ class CapacityPlanner:
                     known.add(offer)
                 self._solo = _SoloOverride(override, reason, known)
         if override:
-            selected = frozenset([override])
-            helpers = frozenset()
+            helpers = _partial_helpers(minimum_w - watts[override], candidates, confirmed,
+                                       previous.helpers if previous else frozenset())
+            selected = helpers.union([override])
         if self._solo or not offer or (enough_open and boiler_on):
             self._group_opening = None
         elif self._group_opening:
