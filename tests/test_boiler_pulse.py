@@ -413,6 +413,84 @@ def bedroom_scheduler(residual):
     return scheduler
 
 
+def test_active_bedroom_pulse_ignores_sensor_flicker_after_capacity_wait():
+    scheduler = bedroom_scheduler(0.95)  # Cutoff 18.55, floor 18.7.
+    for now in range(0, 2100, 10):
+        temperature = 18.5 if now % 20 == 0 else 18.6
+        bed = zone(temperature, target=19, opened=True, stamp=1000 + now)
+        plan = tick(scheduler, now, bed, on=now >= 1800)
+        assert plan.valves == {"bed"} and plan.call_for_heat and plan.parked_valve is None
+
+    # A two-step rise during delivery can cut the pulse on its first report.
+    cut = tick(scheduler, 2100, zone(18.7, target=19, opened=True, stamp=3100), on=True)
+    assert not cut.call_for_heat and cut.parked_valve == "bed"
+
+
+def test_capacity_wait_low_cannot_establish_warming_after_ignition():
+    scheduler = bedroom_scheduler(0.95)
+    for now in range(0, 1800, 60):
+        bed = zone(18.2 if now == 0 else 18.5, target=19, opened=True, stamp=1000 + now)
+        assert tick(scheduler, now, bed).call_for_heat
+
+    for now in (1800, 1810, 1880):
+        bed = zone(18.6, target=19, opened=True, stamp=1000 + now)
+        assert tick(scheduler, now, bed, on=True).call_for_heat
+
+
+def test_revised_trend_cannot_cut_a_falling_room_just_after_ignition():
+    scheduler = PulseScheduler(50, 75)
+    for now, temperature in [(0, 19.80), (58, 19.98), (60, 19.97)]:
+        bed = zone(temperature, target=20, demand=0, opened=True, stamp=1000 + now)
+        assert tick(scheduler, now, bed, on=now >= 58).call_for_heat
+    assert scheduler.room_decisions["bed"]["cutoff_temperature"] == 19.92
+
+
+def test_active_in_band_cutoff_waits_for_warming_below_target():
+    scheduler = bedroom_scheduler(0.75)  # Cutoff 18.75, floor 18.7.
+    for now, temperature in [(0, 18.6), (10, 18.7), (20, 18.8), (30, 18.7), (40, 18.8)]:
+        bed = zone(temperature, target=19, opened=True, stamp=1000 + now)
+        assert tick(scheduler, now, bed, on=now > 0).call_for_heat
+    bed = zone(18.9, target=19, opened=True, stamp=1041)
+    assert not tick(scheduler, 41, bed, on=True).call_for_heat
+
+
+def test_sub_band_cutoff_accepts_sustained_one_step_warming_on_fresh_reports():
+    scheduler = bedroom_scheduler(0.95)
+
+    def step(now, temperature, stamp):
+        bed = zone(temperature, target=19, opened=True, stamp=stamp)
+        return tick(scheduler, now, bed, on=now > 0)
+
+    assert step(0, 18.5, 1000).call_for_heat
+    assert step(10, 18.5, 1010).call_for_heat
+    assert step(20, 18.6, 1020).call_for_heat
+    assert step(30, 18.5, 1030).call_for_heat  # Break the first warm stretch.
+    assert step(40, 18.6, 1040).call_for_heat
+    assert step(80, 18.7, 1035).call_for_heat  # Older than the latest warm sample.
+    assert step(90, 18.2, 1035).call_for_heat  # Cannot introduce an earlier low.
+    assert step(100, 18.6, 1040).call_for_heat  # Timer tick with a cached reading.
+    assert not step(110, 18.6, 1110).call_for_heat
+
+
+@pytest.mark.parametrize("temperature", [18.7, 19.5], ids=["learned-cutoff", "upper-limit"])
+def test_decisive_bedroom_warming_stops_without_a_minimum_runtime(temperature):
+    scheduler = bedroom_scheduler(0.95)
+    for now in (0, 10):
+        # Ignition can reuse the current room report. Its temperature is the
+        # starting point even when the sensor first reports again after warming.
+        bed = zone(18.5, target=19, opened=True, stamp=1000)
+        assert tick(scheduler, now, bed, on=now > 0).call_for_heat
+    bed = zone(temperature, target=19, opened=True, stamp=1011)
+    assert not tick(scheduler, 11, bed, on=True).call_for_heat
+
+
+def test_older_report_at_ignition_cannot_seed_a_cold_baseline():
+    scheduler = bedroom_scheduler(0.95)
+    for now, temperature, stamp in [(0, 18.5, 1000), (10, 18.2, 990), (20, 18.6, 1020)]:
+        bed = zone(temperature, target=19, opened=True, stamp=stamp)
+        assert tick(scheduler, now, bed, on=now > 0).call_for_heat
+
+
 @pytest.mark.parametrize("residual", [0.7, 0.78, 0.8, 0.9])
 def test_no_valve_motion_for_bedroom_sensor_flicker_at_narrow_cutoff(residual):
     scheduler = bedroom_scheduler(residual)

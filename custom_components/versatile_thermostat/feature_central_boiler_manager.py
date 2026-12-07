@@ -338,7 +338,11 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
 
         # A number.set_value flow command can itself enable a boiler. Preserve
         # the activation delay: the first write belongs in _activate_later.
-        await self._boiler_flow.refresh(active and self._is_on is True)
+        wrote_flow = await self._boiler_flow.refresh(active and self._is_on is True)
+        if wrote_flow and self._boiler_flow.pulse:
+            # A room may have reported a new temperature during the service call.
+            # Decide whether to continue this run using the new readings and valve feedback.
+            active = self._is_demand_known() and self._heating_requested()
         active = active and self._boiler_flow.can_heat and self._boiler_flow.pulse_permits_heat()
         if self._boiler_flow.enabled:
             await self.refresh_central_boiler_custom_attributes()

@@ -12,7 +12,8 @@ MAX_TREND_INTERVAL = 1200
 MAX_COAST_TIME = 3600    # discard an unresolved peak before unrelated heat can be attributed
 MIN_COAST_TIME = 180
 PEAK_DROP = 0.05        # degrees below the highest post-close measurement
-MIN_PULSE_RISE = 0.1    # measurable warming before ending a pulse that starts above its cutoff
+MIN_PULSE_RISE = 0.1    # one room-sensor step
+PULSE_RISE_SETTLE_TIME = 60  # seconds of reported warming to confirm a single step
 START_MARGIN = 0.1      # one room-sensor step around the lower comfort limit
 START_SETTLE_TIME = 120
 VALVE_REOPEN_DELAY = 180
@@ -59,6 +60,13 @@ class CoastObservation:
 
 
 @dataclass
+class PulseWarming:
+    low: float | None = None
+    stamp: float | None = None
+    rise_since: float | None = None
+
+
+@dataclass
 class RoomHistory:
     target: float
     stamp: float
@@ -71,8 +79,7 @@ class RoomHistory:
     below_limit_since: float | None = None
     reopen_after: float = 0.0
     coast: CoastObservation | None = None
-    pulse_low: float | None = None
-    pulse_low_stamp: float | None = None
+    warming: PulseWarming | None = None
 
     @property
     def waiting_for_peak(self):
@@ -232,25 +239,48 @@ class PulseScheduler:
         forecast = zone.current + min(0.0, self._slope(zone)) * 180
         return zone.current <= zone.target and forecast <= lower + 1e-6
 
-    def _should_close(self, zone):
-        room = self._rooms[zone.key]
-        if room.pulse_low is None or zone.current <= room.pulse_low:
-            room.pulse_low = zone.current
-            room.pulse_low_stamp = zone.observed_at
+    def _should_close(self, zone, receiving_heat):
         if zone.current >= zone.target + self.overshoot:
             return True
         cutoff = self._cutoff_temperature(zone)
-        if zone.current < cutoff - 1e-6:
-            return False
-        if cutoff > zone.target - self.undershoot:
+        at_cutoff = zone.current >= cutoff - 1e-6
+        room = self._rooms[zone.key]
+        if room.warming is None:  # The target changed during this pulse.
+            room.warming = PulseWarming()
+        warming = room.warming
+        stamp = zone.observed_at
+        fresh = warming.stamp is None or (_number(stamp) and stamp > warming.stamp)
+        if fresh and _number(stamp):
+            warming.stamp = stamp
+        if not receiving_heat:
+            # A room may spend half an hour waiting for boiler capacity.
+            # Temperatures during that wait cannot establish delivered warmth.
+            warming.low = warming.rise_since = None
+            return at_cutoff and cutoff > zone.target - self.undershoot
+        if at_cutoff and zone.current >= zone.target:
             return True
-        # A cold radiator can start above a learned cutoff. Give this pulse a
-        # chance to deliver heat before expecting it to coast to the upper edge.
-        fresh = room.pulse_low_stamp is None or (
-            _number(zone.observed_at) and zone.observed_at > room.pulse_low_stamp
-        )
-        return (zone.key in self._heated and fresh
-                and zone.current - room.pulse_low >= MIN_PULSE_RISE - 1e-6)
+        if warming.low is None:
+            # A cached reading at ignition is a baseline. Only a newer report
+            # can show a rise; an out-of-order reading cannot establish either.
+            if fresh or stamp == warming.stamp:
+                warming.low = zone.current
+            return False
+        if not fresh:
+            return False
+        warming.low = min(warming.low, zone.current)
+        rise = zone.current - warming.low
+        if not at_cutoff or rise < MIN_PULSE_RISE - 1e-6:
+            warming.rise_since = None
+            return False
+        # Two steps show warming immediately. A single step below target must
+        # persist across fresh sensor reports, even if a new slope moved the cutoff.
+        if rise >= 2 * MIN_PULSE_RISE - 1e-6:
+            return True
+        if not _number(stamp):
+            return False
+        if warming.rise_since is None:
+            warming.rise_since = stamp
+        return stamp - warming.rise_since >= PULSE_RISE_SETTLE_TIME
 
     def _start_delay(self, now, zone):
         """Qualify a marginal opening without ever delaying a closing command."""
@@ -350,7 +380,6 @@ class PulseScheduler:
                 self._release(key, now)
                 continue
             zone = zones[key]
-            room = self._rooms[key]
             if zone.setback:
                 # The runtime exempts rooms already receiving heat. Cancel an
                 # unserved request without treating it as a thermal cutoff.
@@ -362,9 +391,9 @@ class PulseScheduler:
                 self._opening_since[key] = now
             if zone.open_confirmed:
                 self._opening_since[key] = now
-                if key in self._confirmed and boiler_on and room.pulse_low is not None:
+                if key in self._confirmed and boiler_on and self._rooms[key].warming is not None:
                     self._heated.add(key)
-            if zone.passive_only or self._should_close(zone):
+            if zone.passive_only or self._should_close(zone, zone.open_confirmed and boiler_on):
                 if (zone.open_confirmed or zone.parkable) and (key in self._heated or (boiler_on and key in self._confirmed)):
                     finished_open.add(key)
                 self._finished.add(key)
@@ -418,9 +447,13 @@ class PulseScheduler:
                     else:
                         self._admission_reasons[key] = "lower_limit_forecast"
                     self._opening_since[key] = now
-                    self._rooms[key].coast = None
-                    self._rooms[key].pulse_low = zones[key].current
-                    self._rooms[key].pulse_low_stamp = zones[key].observed_at
+                    room = self._rooms[key]
+                    zone = zones[key]
+                    room.coast = None
+                    room.warming = PulseWarming(
+                        low=zone.current if zone.open_confirmed and boiler_on else None,
+                        stamp=zone.observed_at if _number(zone.observed_at) else None,
+                    )
         self._recovery.update(key for key in self._members if zones[key].recovery)
         parked = zones.get(self.parked_valve)
         if self._members or shared_heat_call:

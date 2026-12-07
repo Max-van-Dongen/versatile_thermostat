@@ -311,10 +311,12 @@ restart.
 
 The pulse cutoff is the upper comfort limit minus the expected temperature
 rise after the heat call ends. For example, a room with a 21 C upper limit and a
-learned 2 C rise can end its call at 19 C. When a cold room starts above its own
-cutoff, the controller waits for confirmed heat and at least 0.1 C of warming
-from that pulse's lowest reading before using the below-band cutoff. Each room
-can then coast while another radiator continues to heat.
+learned 2 C rise can end its call at 19 C. During an active boiler call, a
+below-target cutoff requires warming measured since the boiler came on with
+the room's valve confirmed open. A 0.1 C rise from the lowest reading must hold
+at or above the predicted cutoff across fresh reports for at least 60 seconds.
+A rise of 0.2 C can qualify immediately at that cutoff. Reaching the upper
+comfort limit always ends the room's call immediately.
 
 When a room's predicted cutoff is within 0.1 C of its lower comfort limit or
 below it, a single sensor step can cross both the opening and closing thresholds.
@@ -322,7 +324,7 @@ In this case the room must stay at or below its lower limit for two minutes to
 open, including when joining another room's run. A reading at least 0.1 C below
 the lower limit qualifies immediately. After a temperature cutoff, that room
 waits at least three minutes before requesting a new pulse at the same target,
-even if the boiler had not yet activated. Its heat call ends immediately at cutoff.
+even if the boiler had not yet activated.
 
 Pulse control accepts the thermostat's last room temperature report for 24 hours,
 including a report exactly 24 hours old. After that, the card marks the report

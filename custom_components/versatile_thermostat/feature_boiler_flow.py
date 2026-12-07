@@ -136,10 +136,10 @@ class BoilerFlowManager:
             "reason": reason,
         }
 
-    async def refresh(self, active: bool, *, force=False):
-        """Select and write flow, then publish only successfully commanded state."""
+    async def refresh(self, active: bool, *, force=False) -> bool:
+        """Publish the flow decision and report whether it awaited a successful write."""
         if not self.enabled:
-            return
+            return False
         async with self._lock:
             now = time.monotonic()
             previous_tick = self._last_tick
@@ -150,7 +150,7 @@ class BoilerFlowManager:
             value = finite(state.state) if state else None
             if state is None or value is None or not self.entity_id.startswith("number.") or state.attributes.get("unit_of_measurement") != UnitOfTemperature.CELSIUS:
                 self._publish(now, None, False, "flow_entity_unavailable")
-                return
+                return False
             device_min = finite(state.attributes.get("min"))
             device_max = finite(state.attributes.get("max"))
             step = finite(state.attributes.get("step"))
@@ -164,7 +164,7 @@ class BoilerFlowManager:
                 or abs(device_min + round((self.settings.reference - device_min) / step) * step - self.settings.reference) > 1e-6
             ):
                 self._publish(now, None, False, "flow_entity_range_invalid")
-                return
+                return False
 
             measured = self._measured_flow(time.time())
             sensor_invalid = bool(self.sensor_id and measured is None)
@@ -172,11 +172,11 @@ class BoilerFlowManager:
             if active and self.pulse and not self.pulse.permits_heat():
                 # Setting the flow number can itself enable the boiler.
                 self._publish(now, measured, False, self.pulse.reason if self.pulse.capacity else "waiting_for_valve")
-                return
+                return False
             if sensor_invalid and pulse is not None:
                 # The measurement can disappear while waiting for the lock.
                 self._publish(now, None, False, "flow_sensor_unavailable")
-                return
+                return False
             if sensor_invalid:
                 desired, reason = self.settings.reference, "flow_sensor_unavailable"
             elif pulse is not None and (self.pulse.capacity or pulse.call_for_heat or not self.pulse.native_zones):
@@ -194,9 +194,10 @@ class BoilerFlowManager:
             high = floor((self.settings.maximum - device_min) / step)
             if low > high:
                 self._publish(now, None, False, "flow_entity_range_invalid")
-                return
+                return False
             candidate = device_min + min(high, max(low, round((desired - device_min) / step))) * step
             candidate = round(candidate, 6)
+            should_write = False
             if active:
                 # Apply every new grid value immediately. Allow the number a
                 # few seconds to report an identical command before retrying.
@@ -215,7 +216,7 @@ class BoilerFlowManager:
                     except HomeAssistantError as err:
                         _LOGGER.warning("Cannot set boiler flow: %s", err)
                         self._publish(now, None, False, "flow_write_failed")
-                        return
+                        return False
                     self._last_sent = now
                     self._last_written_target = candidate
                 self.target = candidate
@@ -257,6 +258,7 @@ class BoilerFlowManager:
             elif not active and pulse is None:
                 reason = "idle"
             self._publish(now, self._estimated_flow, learning, reason)
+            return should_write
 
     @property
     def diagnostics(self):
