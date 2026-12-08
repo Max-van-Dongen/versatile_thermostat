@@ -18,6 +18,7 @@ class CapacityRoom:
     helper_allowance: float | None = None
     residual_rise: float = 0
     scheduled_target: float | None = None
+    handoff_target: float | None = None  # verified upcoming target for a running, fully open preheater
 
     def watts(self, supply, exponent):
         """ΔT50 catalogue rating, assuming the design 10 °C supply/return spread."""
@@ -208,6 +209,7 @@ class _SoloOverride:
     heated: bool = False
     opening_group: tuple[frozenset[str], frozenset[str]] | None = None
     deadline: float | None = None
+    handoff_target: float | None = None
 
     def try_new_group(self, now, group, boiler_on):
         """One travel window per new viable group during an established solo run."""
@@ -253,8 +255,9 @@ class CapacityPlanner:
             self.reset()
         self._last = now
         rooms = {room.key: room for room in rooms}
-        callers = frozenset(callers).intersection(rooms)
         confirmed = frozenset(confirmed).intersection(rooms)
+        callers = frozenset(key for key in callers if key in rooms and
+                            (rooms[key].handoff_target is None or (boiler_on and key in confirmed)))
         minimum_w = ceil(minimum_w)
         watts = {key: room.watts(supply, exponent) for key, room in rooms.items()}
         ceilings = {key: room.helper_ceiling for key, room in rooms.items() if room.helper_ceiling is not None}
@@ -268,6 +271,16 @@ class CapacityPlanner:
                 self._waiting_since[key] = now
             if self._solo and self._solo.room == previous.override_room:
                 self._solo.heated = True
+        if self._solo and self._solo.room in callers:
+            room = rooms[self._solo.room]
+            if self._solo.handoff_target != room.handoff_target:
+                if boiler_on and room.handoff_target is None and room.target == self._solo.handoff_target:
+                    # The expected slot has taken over the same running call.
+                    self._solo.handoff_target = None
+                else:
+                    # A different target must qualify for its own override.
+                    self._solo = None
+                    self._waiting_since[room.key] = now
         elapsed = {key: int(now - start) for key, start in self._waiting_since.items()}
 
         # A stuck helper must give another room a chance, even when it would
@@ -331,11 +344,14 @@ class CapacityPlanner:
                 override, reason = self._solo.room, self._solo.reason
         elif callers and not enough_open:
             def temperature_deficit(key):
-                current, target = finite(rooms[key].current), finite(rooms[key].target)
+                room = rooms[key]
+                current = finite(room.current)
+                target = finite(room.handoff_target if room.handoff_target is not None else room.target)
                 return 0 if current is None or target is None else target - current
 
             cold = {key for key in callers if temperature_deficit(key) > deficit + 1e-6}
-            overdue = {key for key in callers if now - self._waiting_since[key] >= wait_seconds}
+            overdue = {key for key in callers if rooms[key].handoff_target is None
+                       and now - self._waiting_since[key] >= wait_seconds}
             eligible = cold | overdue
             # The first viable group gets one valve-travel window. A call
             # becoming urgent partway through that window does not restart it.
@@ -349,7 +365,7 @@ class CapacityPlanner:
                     # A different group selected at the deadline is already
                     # known. Its presence alone must not interrupt the rescue.
                     known.add(offer)
-                self._solo = _SoloOverride(override, reason, known)
+                self._solo = _SoloOverride(override, reason, known, handoff_target=rooms[override].handoff_target)
         if override:
             helpers = _partial_helpers(minimum_w - watts[override], candidates, confirmed,
                                        previous.helpers if previous else frozenset())

@@ -429,3 +429,204 @@ async def test_setback_only_continues_an_existing_capacity_helper_role(
             assert not manager.is_on and values(calls, "number.flow")[-1] == 0
             assert kitchen.valve_open_percent == 0
             assert kitchen.entity_id not in manager.boiler_flow.pulse.diagnostics["capacity"]["helpers"]
+
+
+async def confirm_shared_preheat(hass, manager, caller, guest, timer):
+    """Run the caller and confirm that the scheduled guest is already receiving heat."""
+    await start_office(hass, manager, caller, timer)
+    await evaluate(hass, manager)
+    assert guest.valve_open_percent == 100
+    guest.boiler_pulse_valve_feedback = 1.0
+    manager._nb_active_device_number_entity.native_value = 2
+    await evaluate(hass, manager)
+    assert manager.is_on and guest.prop_algorithm.boiler_heat_request(1)["demand"] == 0
+
+
+def finish_caller(caller):
+    caller.current_temperature = caller.target_temperature + 0.3
+    caller.last_temperature_measure = dt_util.utcnow()
+    caller.prop_algorithm._set_linear_output(0)
+    caller.prop_algorithm.guards._guard_cut_active = True
+
+
+@pytest.mark.parametrize(("pulse_system", "guest_rating"), [
+    ({MINIMUM_CAPACITY: 0}, 8000),
+    ({MINIMUM_CAPACITY: 7000}, 8000),
+    ({MINIMUM_CAPACITY: 7000}, 1200),
+], indirect=["pulse_system"], ids=["pulse", "sufficient-capacity", "deficit-override"])
+async def test_confirmed_preheat_continues_through_last_caller_cutoff_and_new_target(
+    hass, scheduled_rooms, publish, freezer, guest_rating,
+):
+    manager, caller, guest, calls = scheduled_rooms
+    guest.current_temperature = 18.7
+    guest.entry_infos = {RADIATOR_RATING: guest_rating}
+    change, _ = publish(guest, 5, 20.5)
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await confirm_shared_preheat(hass, manager, caller, guest, timer)
+        freezer.tick(timedelta(minutes=2, seconds=54))
+        await evaluate(hass, manager)
+        finish_caller(caller)
+        caller.valve_open_percent = 0
+        caller.boiler_pulse_valve_feedback = 0.0
+        # The old caller drops out with 2m06s until the new target.
+        manager._nb_active_device_number_entity.native_value = 0
+        calls.clear()
+        await evaluate(hass, manager)
+        assert manager.is_on and guest.valve_open_percent == 100
+        if guest_rating == 1200:
+            capacity = manager.boiler_flow.pulse.diagnostics["capacity"]
+            assert capacity["confirmed_w"] < capacity["minimum_w"]
+            assert capacity["override_room"] == guest.entity_id
+
+        freezer.tick(timedelta(minutes=2))
+        guest.current_temperature = 18.8
+        guest.last_temperature_measure = dt_util.utcnow()
+        await evaluate(hass, manager)
+        await manager._keep_alive_boiler(None)
+        await hass.async_block_till_done()
+        assert manager.is_on and guest.valve_open_percent == 100
+        assert guest.target_temperature == 17
+
+        freezer.tick(timedelta(seconds=6))
+        guest.target_temperature = 20.5
+        guest.prop_algorithm.guards._guard_cut_active = False
+        guest.prop_algorithm._set_linear_output(0.65)
+        hass.states.async_remove(change)
+        manager._nb_active_device_number_entity.native_value = 1
+        await evaluate(hass, manager)
+        assert manager.is_on and guest.valve_open_percent == 100
+        assert 0 not in values(calls, "number.flow")
+        assert 0 not in values(calls, "number.kitchen_opening")
+        timer.assert_called_once()
+
+        finish_caller(guest)
+        await evaluate(hass, manager)
+        assert not manager.is_on and values(calls, "number.flow")[-1] == 0
+
+
+@pytest.mark.parametrize("pulse_system", [
+    {MINIMUM_CAPACITY: 0}, {MINIMUM_CAPACITY: 7000},
+], indirect=True, ids=["pulse", "capacity"])
+@pytest.mark.parametrize("withdrawal", ["removed", "rescheduled", "override", "reached", "expired", "lost_feedback"])
+async def test_standalone_preheat_stops_when_its_authorization_ends(
+    hass, scheduled_rooms, publish, freezer, withdrawal,
+):
+    manager, caller, guest, calls = scheduled_rooms
+    guest.entry_infos = {RADIATOR_RATING: 8000}
+    change, override = publish(guest, 2, 20.5)
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await confirm_shared_preheat(hass, manager, caller, guest, timer)
+        finish_caller(caller)
+        await evaluate(hass, manager)
+        assert manager.is_on and guest.valve_open_percent == 100
+
+        if withdrawal == "removed":
+            hass.states.async_remove(change)
+        elif withdrawal == "rescheduled":
+            publish(guest, 15, 20.5)
+        elif withdrawal == "override":
+            hass.states.async_set(override, "on")
+        elif withdrawal == "reached":
+            guest.current_temperature = 20.5
+        elif withdrawal == "expired":
+            freezer.tick(timedelta(minutes=2, seconds=1))
+        else:
+            guest.boiler_pulse_valve_feedback = 0.5
+        assert not manager.boiler_flow.pulse.permits_heat()
+        calls.clear()
+        await evaluate(hass, manager)
+        assert not manager.is_on and values(calls, "number.flow")[-1] == 0
+
+        # Even if the same assignment returns and the valve is still open, it
+        # can only borrow heat again once a real caller starts another run.
+        guest.current_temperature = 18.7
+        guest.boiler_pulse_valve_feedback = 1.0
+        hass.states.async_set(override, "off")
+        publish(guest, 2, 20.5)
+        await evaluate(hass, manager)
+        assert not manager.is_on and 75 not in values(calls, "number.flow")
+        timer.assert_called_once()
+
+
+@pytest.mark.parametrize("pulse_system", [{MINIMUM_CAPACITY: 7000}], indirect=True)
+async def test_small_preheat_deficit_requires_enough_confirmed_capacity(hass, scheduled_rooms, publish):
+    manager, caller, guest, calls = scheduled_rooms
+    # A 0.5 C deficit to the upcoming slot falls within the 1 C override threshold.
+    guest.current_temperature = 20.0
+    publish(guest, 2, 20.5)
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await confirm_shared_preheat(hass, manager, caller, guest, timer)
+        finish_caller(caller)
+        caller.valve_open_percent = 0
+        caller.boiler_pulse_valve_feedback = 0.0
+        await evaluate(hass, manager)
+        assert not manager.is_on and values(calls, "number.flow")[-1] == 0
+        timer.assert_called_once()
+
+
+@pytest.mark.parametrize("pulse_system", [{MINIMUM_CAPACITY: 7000}], indirect=True)
+@pytest.mark.parametrize(("guest_rating", "caller_can_help", "seconds_to_slot", "continues"), [
+    (1200, True, 300, True),
+    (1200, True, 301, False),
+    (1200, False, 120, False),
+    (8000, False, 120, True),
+], ids=["qualified-group-at-five-minutes", "outside-five-minutes",
+        "unrelated-open-valve-blocks-solo", "guest-alone-meets-minimum"])
+async def test_preheat_handoff_when_finished_callers_valve_is_still_open(
+    hass, scheduled_rooms, publish, guest_rating, caller_can_help, seconds_to_slot, continues,
+):
+    manager, caller, guest, calls = scheduled_rooms
+    guest.entry_infos = {RADIATOR_RATING: guest_rating}
+    guest.current_temperature = 18.7
+    if caller_can_help:
+        caller.entry_infos.update({HELPER_ENABLED: True, HELPER_ALLOWANCE: 1.0})
+    publish(guest, seconds_to_slot / 60, 20.5)
+
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await confirm_shared_preheat(hass, manager, caller, guest, timer)
+        finish_caller(caller)
+        assert caller.boiler_pulse_valve_feedback == 1.0
+        calls.clear()
+        await evaluate(hass, manager)
+        assert manager.is_on is continues
+        if continues:
+            assert guest.valve_open_percent == 100
+            assert 0 not in values(calls, "number.flow")
+            capacity = manager.boiler_flow.pulse.diagnostics["capacity"]
+            assert capacity["confirmed_w"] >= 7000
+            assert capacity["helpers"] == ([caller.entity_id] if caller_can_help else [])
+        else:
+            assert values(calls, "number.flow")[-1] == 0
+        timer.assert_called_once()
+
+
+@pytest.mark.parametrize("pulse_system", [{MINIMUM_CAPACITY: 7000}], indirect=True)
+async def test_replacement_target_must_requalify_for_a_solo_preheat_override(
+    hass, scheduled_rooms, publish,
+):
+    manager, caller, guest, calls = scheduled_rooms
+    guest.current_temperature = 18.7
+    change, _ = publish(guest, 2, 20.5)
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await confirm_shared_preheat(hass, manager, caller, guest, timer)
+        finish_caller(caller)
+        caller.valve_open_percent = 0
+        caller.boiler_pulse_valve_feedback = 0.0
+        manager._nb_active_device_number_entity.native_value = 1
+        await evaluate(hass, manager)
+        assert manager.is_on
+        assert manager.boiler_flow.pulse.diagnostics["capacity"]["override_room"] == guest.entity_id
+
+        # A replacement slot requests ordinary heat, with only 0.7 C left to gain.
+        hass.states.async_remove(change)
+        guest.target_temperature = 19.4
+        guest.prop_algorithm.guards._guard_cut_active = False
+        guest.prop_algorithm._set_linear_output(0.65)
+        assert not manager.boiler_flow.pulse.permits_heat()
+        calls.clear()
+        await evaluate(hass, manager)
+        capacity = manager.boiler_flow.pulse.diagnostics["capacity"]
+        assert capacity["callers"] == [guest.entity_id]
+        assert capacity["override_room"] is None
+        assert not manager.is_on and values(calls, "number.flow")[-1] == 0
+        timer.assert_called_once()

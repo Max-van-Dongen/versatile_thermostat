@@ -46,6 +46,7 @@ class PulseDecision:
     reason: str
     recovery_zones: frozenset[str] = frozenset()
     parked_valve: str | None = None  # held open with no heat request
+    handoff_zones: frozenset[str] = frozenset()  # confirmed scheduled preheaters carrying an existing call
 
 
 @dataclass
@@ -357,7 +358,7 @@ class PulseScheduler:
         return "not_cooling"
 
     def update(self, now, zones, water=None, burner=None, boiler_on=False, outdoor=None, *,
-               shared_heat_call=False, allow_companions=True, deferred_openings=(), assisting=()):
+               shared_heat_call=False, allow_companions=True, deferred_openings=(), assisting=(), handoff_zones=()):
         """A confirmed independent heat call can also admit eligible cooling companions."""
         self.opening_timeouts.clear()
         zones = {z.key: z for z in zones if _number(z.current) and _number(z.target)
@@ -405,7 +406,8 @@ class PulseScheduler:
 
         confirmed = {key for key in self._members if zones[key].open_confirmed}
         stop = None
-        if confirmed and self._confirmed and boiler_on:
+        handoff = frozenset(key for key in handoff_zones if key in zones and zones[key].open_confirmed and boiler_on)
+        if (confirmed or handoff) and self._confirmed and boiler_on:
             stop = self._burner_stop(now, water, burner)
         else:
             self._saw_flame = False
@@ -455,18 +457,23 @@ class PulseScheduler:
                         stamp=zone.observed_at if _number(zone.observed_at) else None,
                     )
         self._recovery.update(key for key in self._members if zones[key].recovery)
+        # An already heated preheater near its next slot can carry the last call.
+        # Ordinary callers take priority and a burner rest always ends the handoff.
+        if shared_heat_call or any(zones[key].open_confirmed for key in self._members) or now < self._rest_until:
+            handoff = frozenset()
         parked = zones.get(self.parked_valve)
-        if self._members or shared_heat_call:
+        if self._members or shared_heat_call or handoff:
             self.parked_valve = None
         elif finished_open:
             self.parked_valve = min(finished_open)
         elif parked is None or not (parked.open_confirmed or parked.parkable):
             self.parked_valve = None
         confirmed = {key for key in self._members if zones[key].open_confirmed}
+        confirmed.update(handoff)
         self._confirmed = confirmed
         if confirmed:
             phase = "recovery" if self._recovery & confirmed else "heating"
-            reason = "confirmed_open"
+            reason = "scheduled_preheat_handoff" if handoff else "confirmed_open"
         elif self._members:
             phase, reason = "opening", "waiting_for_valve"
         else:
@@ -479,7 +486,7 @@ class PulseScheduler:
         for key, zone in zones.items():
             has_slope = self._rooms[key].has_trend or _number(zone.slope_per_hour)
             self.room_decisions[key] = {
-                "reason": held.get(key) or self._room_reason(now, zone),
+                "reason": "scheduled_preheat_handoff" if key in handoff else held.get(key) or self._room_reason(now, zone),
                 "slope_per_hour": round(self._slope(zone) * 3600, 4) if has_slope else None,
                 "lower_temperature": round(zone.target - self.undershoot, 3),
                 "upper_temperature": round(zone.target + self.overshoot, 3),
@@ -490,9 +497,9 @@ class PulseScheduler:
                 headroom = max(1, self.maximum - zone.current)
                 emitted = min(1.0, (max(0, water - zone.current) / headroom) ** self.exponent)
             self._previous[key] = (zone.demand, emitted)
-        return PulseDecision(phase, frozenset(self._members), bool(confirmed),
+        return PulseDecision(phase, frozenset(self._members) | handoff, bool(confirmed),
                              self.maximum if confirmed else 0.0, reason, frozenset(self._recovery),
-                             self.parked_valve)
+                             self.parked_valve, handoff)
 
     def _settings(self):
         return [self.minimum, self.maximum, self.overshoot, self.undershoot, self.exponent]

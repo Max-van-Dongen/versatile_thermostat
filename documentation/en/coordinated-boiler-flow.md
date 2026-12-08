@@ -225,8 +225,14 @@ you want to participate.
 - **Within 45 minutes of a higher target**, a room can open its valve during
   another room's active heat call. For example, an office scheduled to switch
   to 20.5 °C at 09:00 can join a bedroom heat call from 08:15. The
-  upcoming target bounds preheating. The schedule alone cannot start the
-  boiler or keep it running after the other room finishes.
+  upcoming target bounds preheating. Another room must start the boiler first.
+- **In the final five minutes before a higher target**, a room already receiving
+  heat with its valve confirmed fully open can take over when the original caller
+  finishes. Its temperature must still be below the cutoff for the upcoming target.
+  The confirmed radiators must cover the boiler minimum unless the room qualifies
+  for the configured temperature-deficit override against the upcoming target.
+  The room's schedule decision then reads `scheduled_preheat_handoff`. When the
+  scheduled target takes effect, ordinary room control takes over.
 - **A room scheduled Off** can wake early for the same shared run. This needs
   its Chauffage **Planned preset** and **Override** entities to confirm the
   current Off slot and the absence of an override. Use Chauffage 0.11.2 or

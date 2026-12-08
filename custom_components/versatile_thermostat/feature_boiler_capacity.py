@@ -79,7 +79,8 @@ class BoilerCapacityControl:
             self.closing_helpers.update(self.decision.helpers)
         self.decision = None
 
-    def plan(self, now, now_wall, zones, inputs, pulse, native, scheduler, boiler_on, scheduled_targets=None):
+    def plan(self, now, now_wall, zones, inputs, pulse, native, scheduler, boiler_on,
+             scheduled_targets=None, handoff_targets=None):
         controlled = {item.key: item for item in inputs}
         self.rooms = {}
         self.native = set(native)
@@ -102,6 +103,7 @@ class BoilerCapacityControl:
                 residual_rise=(scheduler.expected_helper_rise(item)
                                if allowance is not None or upcoming is not None else 0),
                 scheduled_target=upcoming,
+                handoff_target=(handoff_targets or {}).get(key),
             )
             position = getattr(zone, "boiler_pulse_valve_feedback", None)
             if str(zone.hvac_mode) == "heat" and full_open(zone, position):
@@ -153,6 +155,8 @@ class BoilerCapacityControl:
             if schedule_ok is not None and not schedule_ok(zone):
                 return False
             planned = self.rooms[key]
+            if planned.handoff_target is not None and (not boiler_on or schedule_ok is None):
+                return False
             if not available_room(zone, now_wall) or finite(zone.target_temperature) != planned.target:
                 return False
             if optional:
@@ -171,7 +175,8 @@ class BoilerCapacityControl:
                     return False
                 request = algo.boiler_heat_request(self.settings.opening)
                 if (request.get("reference_required") or not (request.get("pulse_eligible")
-                        or (key in decision.helpers and request.get("capacity_helper_eligible"))
+                        or ((key in decision.helpers or planned.handoff_target is not None)
+                            and request.get("capacity_helper_eligible"))
                         or (key in decision.callers and request.get("recovery_eligible")))):
                     return False
             checked.add(key)

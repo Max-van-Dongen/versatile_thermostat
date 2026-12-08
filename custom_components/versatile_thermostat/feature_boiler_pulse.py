@@ -17,6 +17,9 @@ from .feature_boiler_capacity import (
 )
 
 
+PREHEAT_HANDOFF_SECONDS = 5 * 60
+
+
 class PulseRuntime:
     """Coordinate eligible zones through their ordinary SmartPI valve controls."""
 
@@ -56,6 +59,7 @@ class PulseRuntime:
         self.schedule = {}
         self._hints = {}
         self._preheaters = {}
+        self._preheat_callers = {}
         self._eligible_for_preheat = set()
         self._served = set()
         self._handoff_anchors = set()
@@ -252,6 +256,7 @@ class PulseRuntime:
         self.wake.stop(pump_path=self._overrun_valve,
                        pump_seconds=overrun["configured_sec"] if self.boiler_on else overrun["remaining_sec"])
         self._preheaters.clear()
+        self._preheat_callers.clear()
         self._served.clear()
         self._handoff_anchors.clear()
         self._handoff_hints.clear()
@@ -358,7 +363,22 @@ class PulseRuntime:
     def _schedule_allows(self, zone):
         """Recheck the live schedule before a positive write, including during start delay."""
         key = zone.entity_id
-        hint = schedule_hint(self.flow.hass, zone, time.time())
+        now_wall = time.time()
+        hint = schedule_hint(self.flow.hass, zone, now_wall)
+        if key in self._preheat_callers:
+            expected = self._preheat_callers[key]
+            if (not self.boiler_on or not available_room(zone, now_wall) or not self._continuing(zone)
+                    or not self._can_circulate(key, finite(zone.current_temperature))):
+                return False
+            if hint != expected or not 0 < expected.starts_at - now_wall <= PREHEAT_HANDOFF_SECONDS:
+                return False
+            algo = getattr(zone, "prop_algorithm", None)
+            if getattr(algo, "boiler_pulse_protocol", None) != 1:
+                return False
+            request = algo.boiler_heat_request(self.flow.settings.opening)
+            return (not request.get("reference_required")
+                    and bool(request.get("capacity_helper_eligible") or request.get("pulse_eligible"))
+                    and (not self.wake.owns(key) or self.wake.eligible(zone, hint)))
         if key in self._preheaters:
             return hint == self._preheaters[key] and (
                 not self.wake.owns(key) or self.wake.eligible(zone, hint))
@@ -366,11 +386,29 @@ class PulseRuntime:
             return False
         return hint is None or hint.action != "setback" or self._continuing(zone)
 
+    def _handoff_candidates(self, inputs, now_wall, raw_demand):
+        """Continue only the same slot and radiator that was already receiving heat."""
+        if (not self.boiler_on or raw_demand is None or self._closing_parked_valve or self._overrun_valve):
+            return {}
+        prior = self._preheaters | self._preheat_callers
+        candidates = {}
+        for item in inputs:
+            key = item.key
+            hint = self._hints.get(key)
+            if (not hint or hint != prior.get(key) or key not in self._eligible_for_preheat
+                    or key not in self._served or not item.open_confirmed
+                    or not 0 < hint.starts_at - now_wall <= PREHEAT_HANDOFF_SECONDS):
+                continue
+            cutoff = hint.target - max(self.scheduler.undershoot, self.scheduler.expected_helper_rise(item))
+            if item.current < cutoff - 1e-6:
+                candidates[key] = (hint, cutoff)
+        return candidates
+
     def _scheduled_offers(self, inputs, native, previous, raw_demand):
         """A schedule can borrow an independently confirmed run, never create one."""
         primary = self.decision.valves | native
         confirmed = {item.key for item in inputs if item.open_confirmed} | native
-        anchors = primary & confirmed
+        anchors = (primary & confirmed) - self.decision.handoff_zones
         if previous and previous.override_room:
             anchors &= {previous.override_room}
         active_anchors = anchors & self._served
@@ -401,7 +439,8 @@ class PulseRuntime:
         load_inputs = []
         prior_helpers = previous.helpers if previous else set()
         for item in inputs:
-            if item.key in self._circulation_only or (self.wake.owns(item.key) and item.key not in offers):
+            if (item.key in self._circulation_only or (self.wake.owns(item.key)
+                    and item.key not in offers and item.key not in self._preheat_callers)):
                 continue
             hint = self._hints.get(item.key)
             if (hint and hint.action == "setback" and item.key not in base.valves
@@ -412,7 +451,8 @@ class PulseRuntime:
             load_inputs.append(item)
         cap = self.capacity.plan(self.observed_at, now_wall, zones, load_inputs,
                                  base, native, self.scheduler, self.boiler_on,
-                                 scheduled_targets={key: hint.target for key, hint in offers.items()})
+                                 scheduled_targets={key: hint.target for key, hint in offers.items()},
+                                 handoff_targets={key: hint.target for key, hint in self._preheat_callers.items()})
         selected = offers.keys() & cap.helpers
         if cap.reason == "waiting_for_capacity_valves" or (cap.reason == "capacity_ready" and not self.boiler_on):
             # The capacity planner breaks a solo call before commanding
@@ -465,6 +505,7 @@ class PulseRuntime:
             bypass = "central_demand_unavailable"
         if self.water is None or bypass:
             self._preheaters.clear()
+            self._preheat_callers.clear()
             self._handoff_anchors.clear()
             self._handoff_hints.clear()
             self._reconfirm_openings.clear()
@@ -513,16 +554,22 @@ class PulseRuntime:
             # first expires, even if the previous coordinator tick was late.
             deferred.update(item.key for item in inputs if item.key in previous.valves and item.parkable
                             and not item.open_confirmed and item.key not in self._reconfirmed_at)
+        candidates = self._handoff_candidates(inputs, now_wall, raw_demand)
         self.decision = self.scheduler.update(
             now=now, zones=inputs,
             water=self.water, burner=self._burner(),
             boiler_on=boiler_on is True, outdoor=outdoor, shared_heat_call=native_heat_call,
             allow_companions=self.capacity is None, deferred_openings=deferred,
-            assisting=self._preheaters.keys() | (previous.helpers if previous else set()),
+            assisting=self._preheaters.keys() | self._preheat_callers.keys() | (previous.helpers if previous else set()),
+            handoff_zones=candidates,
         )
         offers, anchors = self._scheduled_offers(inputs, native, previous, raw_demand)
         for key in self.decision.valves | native:
             self._passive_helper_limits.pop(key, None)
+        self._preheat_callers = {}
+        for key in self.decision.handoff_zones:
+            self._preheat_callers[key], self._passive_helper_limits[key] = candidates[key]
+            self.schedule[key]["decision"] = "scheduled_preheat_handoff"
         self._preheaters = {}
         self._handoff_anchors.clear()
         self._handoff_hints.clear()
@@ -584,8 +631,9 @@ class PulseRuntime:
         return permitted
 
     def _sync_wakes(self, zones, now_wall):
-        self.wake.sync({zone.entity_id: zone for zone in zones}, self._preheaters, now_wall,
-                       pump_path=self._overrun_valve)
+        requests = self._preheaters | {key: hint for key, hint in self._preheat_callers.items()
+                                       if self.decision and key in self.decision.valves and self.decision.call_for_heat}
+        self.wake.sync({zone.entity_id: zone for zone in zones}, requests, now_wall, pump_path=self._overrun_valve)
 
     def _check_parked_closure(self, zones, requested=()):
         """A transfer waits for closure unless the old room rejoins or leaves control."""
@@ -599,7 +647,9 @@ class PulseRuntime:
         """A qualifying override caller can supersede ordinary demand thresholds."""
         decision = self.capacity.decision if self.capacity else None
         rescue = decision is not None and decision.override_room is not None
-        return raw_demand is not None and bool(raw_demand or rescue) and self.permits_heat()
+        carrying = (self.boiler_on and self.decision and self.decision.call_for_heat
+                    and bool(self._preheat_callers.keys() & self.decision.valves))
+        return raw_demand is not None and bool(raw_demand or rescue or carrying) and self.permits_heat()
 
     def _can_circulate(self, key, current):
         limit = self._passive_helper_limits.get(key)
@@ -685,7 +735,7 @@ class PulseRuntime:
 
     def _helper_limit(self, key):
         selected = self.capacity.decision if self.capacity else None
-        if key in self._preheaters or (selected and key in selected.helpers):
+        if key in self._preheaters or key in self._preheat_callers or (selected and key in selected.helpers):
             return self._passive_helper_limits.get(key)
         return None
 
@@ -704,7 +754,7 @@ class PulseRuntime:
             if (not available_room(zone, time.time()) or finite(zone.target_temperature) != room.target
                     or not room.can_assist_at(zone.current_temperature) or not self._schedule_allows(zone)):
                 opening = 0.0
-        elif key in self._preheaters and not self._schedule_allows(zone):
+        elif (key in self._preheaters or key in self._preheat_callers) and not self._schedule_allows(zone):
             opening = 0.0
         if opening is None and self.wake.owns(key):
             # A Heat service can race a cancellation or invalid observation.
