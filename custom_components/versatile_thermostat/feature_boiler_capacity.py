@@ -53,7 +53,7 @@ class BoilerCapacityControl:
         self.decision = None
         self.native = set()
         self.closing_helpers = set()
-        self._partial_close_until = {}
+        self._partial_closures = {}
         self.waiting_targets = {}
 
     def reset(self):
@@ -73,7 +73,7 @@ class BoilerCapacityControl:
             }
             self.planner.retain_callers(self.waiting_targets)
         self.native.clear()
-        self._partial_close_until.clear()
+        self._partial_closures.clear()
         self.rooms.clear()
         if self.decision:
             self.closing_helpers.update(self.decision.helpers)
@@ -119,31 +119,37 @@ class BoilerCapacityControl:
         self.waiting_targets = {key: self.rooms[key].target for key in self.decision.callers}
         if previous:
             self.closing_helpers.update(previous.helpers - self.decision.valves)
-        if boiler_on and previous and previous.override_room and previous.override_room == self.decision.override_room:
+        if boiler_on and previous and previous.override_room:
+            # The same caller can keep heating as its surplus partial helper
+            # closes, even if confirmed group capacity replaces the override.
             for key in previous.helpers - self.decision.valves:
-                self._partial_close_until[key] = now + OPEN_TIMEOUT
-        else:
-            self._partial_close_until.clear()
+                self._partial_closures[key] = (previous.override_room, now + OPEN_TIMEOUT)
         self.closing_helpers.difference_update(self.decision.valves)
         self.closing_helpers = {zone.entity_id for zone in zones if zone.entity_id in self.closing_helpers
                                 and not self._closed_for_override(zone)}
-        self._partial_close_until = {key: until for key, until in self._partial_close_until.items()
-                                     if key in self.closing_helpers and now < until}
+        self._partial_closures = {
+            key: (owner, until) for key, (owner, until) in self._partial_closures.items()
+            if boiler_on and key in self.closing_helpers and now < until
+            and owner in self.decision.callers & self.decision.valves & confirmed
+            and self.decision.override_room in (None, owner)
+        }
         return self.decision
 
     def permits(self, zones, schedule_ok=None, *, boiler_on=False):
         decision = self.decision
-        if decision is None or (self.closing_helpers and not (boiler_on and decision.override_room)):
+        if decision is None:
             return False
         now_wall = time.time()
         confirmed = set()
         checked = set()
+        required_open = set()
         for zone in zones:
             key = zone.entity_id
             if key not in decision.valves:
-                if decision.override_room is not None and not self._closed_for_override(zone):
+                if (decision.override_room or key in self.closing_helpers) and not self._closed_for_override(zone):
                     if not (boiler_on and self._can_finish_closing(zone, now_wall, schedule_ok)):
                         return False
+                    required_open.add(self._partial_closures[key][0])
                 if key in self.closing_helpers:
                     checked.add(key)
                 continue
@@ -182,13 +188,14 @@ class BoilerCapacityControl:
             checked.add(key)
             if full_open(zone, getattr(zone, "boiler_pulse_valve_feedback", None)):
                 confirmed.add(key)
-        return (decision.valves | self.closing_helpers) <= checked and decision.permits(confirmed)
+        return (required_open <= confirmed and (decision.valves | self.closing_helpers) <= checked
+                and decision.permits(confirmed))
 
     def _can_finish_closing(self, zone, now_wall, schedule_ok):
-        """Allow normal valve travel during the same running override below the room ceiling."""
+        """Allow bounded valve travel on the same run below the room ceiling."""
         key = zone.entity_id
         room = self.rooms.get(key)
-        return (key in self._partial_close_until and time.monotonic() < self._partial_close_until[key]
+        return (key in self._partial_closures and time.monotonic() < self._partial_closures[key][1]
                 and room is not None and room.helper_ceiling is not None
                 and available_room(zone, now_wall) and finite(zone.target_temperature) == room.target
                 and finite(zone.current_temperature) < room.helper_ceiling - 1e-6

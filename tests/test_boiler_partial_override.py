@@ -87,6 +87,79 @@ async def test_office_override_admits_only_kitchen_and_needs_the_office_open(has
         assert not manager.is_on and commands(calls)[-1] == 0
 
 
+@pytest.mark.parametrize("outcome", ["confirmed", "cancelled", "stuck", "lost_flow", "lost_call"])
+async def test_living_room_joins_office_with_kitchen_assistance(hass, office_call, freezer, outcome):
+    manager, office, kitchen, living, calls = office_call
+    pulse = manager.boiler_flow.pulse
+    kitchen.target_temperature = 18
+    kitchen.current_temperature = 18.7
+    living.current_temperature = 19.3
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        office.boiler_pulse_valve_feedback = kitchen.boiler_pulse_valve_feedback = 1.0
+        manager._nb_active_device_number_entity.native_value = 2
+        await evaluate(hass, manager)
+        await timer.call_args.args[2](None)
+        assert manager.is_on and commands(calls)[-1] == 75
+        calls.clear()
+
+        # A running override can outlast the deficit that originally started it.
+        office.current_temperature = 20.4
+        await evaluate(hass, manager)
+        prior = pulse.diagnostics["capacity"]
+        assert prior["override_room"] == office.entity_id
+        assert prior["helpers"] == [kitchen.entity_id]
+        assert prior["confirmed_w"] == 5586
+
+        # The target update can precede SmartPI releasing its comfort cut.
+        living.target_temperature = 20.5
+        await evaluate(hass, manager)
+        assert office.valve_open_percent == kitchen.valve_open_percent == living.valve_open_percent == 100
+        assert manager.is_on and 0 not in commands(calls)
+        living.prop_algorithm.guards._guard_cut_active = False
+        living.boiler_pulse_valve_feedback = 0.6
+        await manager._keep_alive_boiler(None)
+        moving = pulse.diagnostics["capacity"]
+        assert moving["reason"] == prior["reason"]
+        assert moving["override_room"] == office.entity_id
+        assert living.entity_id in moving["callers"]
+        assert moving["confirmed_w"] == 5586 and moving["planned_w"] == 9394
+        assert manager.is_on and 0 not in commands(calls)
+        assert not pulse.diagnostics["pump_overrun"]["active"]
+
+        if outcome == "lost_flow":
+            office.boiler_pulse_valve_feedback = 0.99
+        elif outcome == "lost_call":
+            office.hvac_mode = "off"
+        elif outcome == "cancelled":
+            living.target_temperature = 17
+            living.valve_open_percent = 0
+            living.boiler_pulse_valve_feedback = 0.0
+        elif outcome == "stuck":
+            living.boiler_pulse_valve_feedback = 0.0
+            freezer.tick(timedelta(seconds=181))
+        else:
+            kitchen.target_temperature = 20.5
+            kitchen.prop_algorithm.guards._guard_cut_active = False
+            living.boiler_pulse_valve_feedback = 1.0
+            manager._nb_active_device_number_entity.native_value = 3
+        await evaluate(hass, manager)
+        timer.assert_called_once()
+        if outcome in ("lost_flow", "lost_call"):
+            assert not manager.is_on and commands(calls)[-1] == 0
+            return
+        assert manager.is_on and 0 not in commands(calls)
+        assert not pulse.diagnostics["pump_overrun"]["active"]
+        final = pulse.diagnostics["capacity"]
+        if outcome in ("cancelled", "stuck"):
+            assert living.valve_open_percent == 0
+            assert final["override_room"] == office.entity_id
+            assert final["helpers"] == [kitchen.entity_id]
+        else:
+            assert final["reason"] == "capacity_ready" and final["confirmed_w"] == 9394
+            assert final["override_room"] is None and not final["helpers"]
+
+
 @pytest.mark.parametrize("outcome", ["closed", "stuck", "ceiling", "guard", "restart"])
 async def test_kitchen_cutoff_keeps_the_office_running_only_during_safe_valve_travel(
     hass, office_call, freezer, outcome,

@@ -234,9 +234,9 @@ async def test_guest_full_open_feedback_alone_does_not_authorize_boiler_service(
 
 
 @pytest.mark.parametrize("pulse_system", [{MINIMUM_CAPACITY: 6500}], indirect=True)
-@pytest.mark.parametrize("override_at_ignition", [False, True])
-async def test_schedule_can_replace_a_solo_run_with_a_confirmed_sufficient_group(
-    hass, scheduled_rooms, publish, override_at_ignition,
+@pytest.mark.parametrize("withdraw_during_travel", [False, True])
+async def test_schedule_can_expand_a_running_override_without_reignition(
+    hass, scheduled_rooms, publish, withdraw_during_travel,
 ):
     manager, office, kitchen, calls = scheduled_rooms
     office.entry_infos = {RADIATOR_RATING: 2200}
@@ -244,26 +244,26 @@ async def test_schedule_can_replace_a_solo_run_with_a_confirmed_sufficient_group
     with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
         await start_office(hass, manager, office, timer)
         assert manager.boiler_flow.pulse.diagnostics["capacity"]["override_room"] == office.entity_id
+        calls.clear()
         _, override = publish(kitchen, 45, 20)
         await evaluate(hass, manager)
-        assert not manager.is_on and values(calls, "number.flow")[-1] == 0
-        await evaluate(hass, manager)
+        assert manager.is_on and 0 not in values(calls, "number.flow")
         assert kitchen.valve_open_percent == 100
         manager._nb_active_device_number_entity.native_value = 2
         kitchen.boiler_pulse_valve_feedback = 0.99
         await evaluate(hass, manager)
-        assert not manager.is_on and timer.call_count == 1
+        assert manager.is_on and timer.call_count == 1
+        assert manager.boiler_flow.pulse.diagnostics["capacity"]["override_room"] == office.entity_id
+        if withdraw_during_travel:
+            hass.states.async_set(override, "on")
+            assert not manager.boiler_flow.pulse.permits_heat()
+            await evaluate(hass, manager)
+            assert not manager.is_on and values(calls, "number.flow")[-1] == 0
+            return
         kitchen.boiler_pulse_valve_feedback = 1.0
         await evaluate(hass, manager)
-        assert timer.call_count == 2
-        if override_at_ignition:
-            hass.states.async_set(override, "on")
-            calls.clear()
-            await timer.call_args.args[2](None)
-            assert not manager.is_on and set(values(calls, "number.flow")) <= {0}
-            return
-        await timer.call_args.args[2](None)
-        assert manager.is_on and values(calls, "number.flow")[-1] == 75
+        timer.assert_called_once()
+        assert manager.is_on and 0 not in values(calls, "number.flow")
         capacity = manager.boiler_flow.pulse.diagnostics["capacity"]
         assert not capacity["override_room"]
         assert capacity["callers"] == [office.entity_id] and capacity["helpers"] == [kitchen.entity_id]

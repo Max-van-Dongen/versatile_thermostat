@@ -193,8 +193,18 @@ The central demand sensors must still be available. An override can proceed
 below the usual active-device or power thresholds. A helper cannot start or
 extend a run after the qualifying caller finishes.
 
-Each helper closes at its predicted cutoff. During the same running override,
-the caller can continue while the helper valve travels closed. If the helper
+From **10.6.6.post26**, raising another room's target during an override
+can expand the running group without cycling the boiler. VTherm keeps the
+original caller heating while the extra valves open, provided the caller
+still needs heat and remains confirmed fully open. Only confirmed radiators
+count toward the minimum. Once they provide enough capacity, normal control
+takes over without a new start delay. If an extra valve fails to open within
+three minutes, the existing override can continue while it remains valid.
+If the boiler is already off, the usual startup checks still apply.
+
+Each helper closes at its predicted cutoff or when the confirmed group no
+longer needs it. The original caller can continue heating while its partial
+helper closes, including during the switch to normal control. If the helper
 reaches its configured ceiling, loses eligibility for safe circulation, or
 fails to confirm closure within three minutes, heating waits for closure.
 
@@ -245,8 +255,8 @@ you want to participate.
   finish its current call.
 
 During an active override, an upcoming room can contribute partial capacity
-within its scheduled target. If a new group can meet the minimum, the
-coordinator checks full-open capacity before starting its normal group run.
+within its scheduled target. The coordinator checks full-open capacity
+before handing the running call over to normal group control.
 Pump overrun still applies.
 
 The boiler pulse diagnostics card shows the upcoming change and the scheduled

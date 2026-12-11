@@ -1,6 +1,9 @@
 """Verify helper retirement while heating and pump circulation share valve commands."""
 
+from datetime import timedelta
 from unittest.mock import patch
+
+import pytest
 
 from .test_boiler_capacity_pair import evaluate, pytestmark, rooms
 from .test_boiler_pulse_pair import commands, pulse_system
@@ -32,6 +35,50 @@ async def test_verified_solo_rescue_can_satisfy_heat_request_below_device_count_
         calls.clear()
         await manager._keep_alive_boiler(None)
         assert commands(calls)[-1] == 75
+
+
+@pytest.mark.parametrize("outcome", ["closed", "expired", "too_warm", "lost_owner"])
+async def test_surplus_partial_helper_can_finish_closing_on_the_same_run(hass, rooms, freezer, outcome):
+    manager, office, kitchen, living, calls = rooms
+    office.current_temperature = 18.9
+    living.current_temperature = 18
+    pulse = manager.boiler_flow.pulse
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await evaluate(hass, manager)
+        office.boiler_pulse_valve_feedback = kitchen.boiler_pulse_valve_feedback = 1.0
+        manager._nb_active_device_number_entity.native_value = 2
+        await evaluate(hass, manager)
+        await timer.call_args.args[2](None)
+        assert manager.is_on and pulse.diagnostics["capacity"]["helpers"] == [kitchen.entity_id]
+        calls.clear()
+
+        # The living room and office alone are sufficient once both are open.
+        living.target_temperature = 20.5
+        await evaluate(hass, manager)
+        assert manager.is_on and living.valve_open_percent == kitchen.valve_open_percent == 100
+        living.boiler_pulse_valve_feedback = 1.0
+        await evaluate(hass, manager)
+        assert kitchen.valve_open_percent == 0
+        assert manager.is_on and 0 not in commands(calls)
+        assert pulse.diagnostics["capacity"]["reason"] == "capacity_ready"
+        kitchen.boiler_pulse_valve_feedback = 0.4
+        await manager._keep_alive_boiler(None)
+        assert manager.is_on and 0 not in commands(calls)
+        if outcome == "closed":
+            kitchen.boiler_pulse_valve_feedback = 0.0
+            freezer.tick(timedelta(seconds=181))
+        elif outcome == "expired":
+            freezer.tick(timedelta(seconds=181))
+        elif outcome == "too_warm":
+            kitchen.current_temperature = 18
+        else:
+            office.hvac_mode = "off"
+        await evaluate(hass, manager)
+        timer.assert_called_once()
+        if outcome == "closed":
+            assert manager.is_on and 0 not in commands(calls)
+        else:
+            assert not manager.is_on and commands(calls)[-1] == 0
 
 
 async def test_retiring_hot_helper_must_confirm_closed_before_other_rooms_can_fire(hass, rooms):

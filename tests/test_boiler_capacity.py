@@ -239,17 +239,17 @@ def test_partial_run_keeps_its_kitchen_open_during_handoff_to_a_new_adequate_gro
 
     rooms[2] = replace(rooms[2], current=19.5)
     handoff = plan(planner, 20, rooms, confirmed=pair, minimum_w=6500, on=True)
-    assert handoff.reason == "waiting_for_capacity_valves" and handoff.override_room is None
-    assert handoff.valves == pair and handoff.helpers == {"kitchen"} and not handoff.permits(pair)
-    opening = plan(planner, 21, rooms, confirmed=pair, minimum_w=6500)
-    assert opening.valves == full_group and opening.helpers == {"kitchen", "living"}
-    assert not opening.permits(pair) and not opening.permits({"kitchen", "living"})
-    ready = plan(planner, 50, rooms, confirmed=full_group, minimum_w=6500)
+    assert handoff.reason == initial.reason and handoff.override_room == "office"
+    assert handoff.valves == full_group and handoff.helpers == {"kitchen", "living"}
+    assert handoff.permits(pair) and not handoff.permits({"kitchen", "living"})
+    assert handoff.diagnostics["confirmed_w"] == 5754
+    ready = plan(planner, 50, rooms, confirmed=full_group, minimum_w=6500, on=True)
     assert ready.reason == "capacity_ready" and ready.override_room is None and ready.permits(full_group)
 
 
 @pytest.mark.parametrize("stuck", [False, True])
-def test_solo_can_transfer_to_a_new_genuine_call_without_confirming_a_closed_valve(stuck):
+@pytest.mark.parametrize("first_as_helper", [False, True])
+def test_solo_can_transfer_to_a_new_genuine_call_without_restarting(stuck, first_as_helper):
     p = CapacityPlanner()
     # The living room is at its helper ceiling at first. Its own later call
     # provides a viable group during an already established solo run.
@@ -258,22 +258,58 @@ def test_solo_can_transfer_to_a_new_genuine_call_without_confirming_a_closed_val
     assert plan(p, 0, rooms, confirmed=office).override_room == "office"
     assert plan(p, 10, rooms, confirmed=office, on=True).permits(office)
     rooms[1] = replace(rooms[1], target=21)
-    pause = plan(p, 20, rooms, callers=both, confirmed=office, on=True)
-    assert pause.valves == office and not pause.permits(office)
-    opening = plan(p, 25, rooms, callers=both, confirmed=office)
-    assert opening.valves == both and not opening.permits(office)
-    assert plan(p, 26, rooms, callers=both, confirmed=office).override_room is None
+    for now in (20, 25, 199):
+        # SmartPI can release its comfort cut after the target change.
+        callers = office if first_as_helper and now == 20 else both
+        opening = plan(p, now, rooms, callers=callers, confirmed=office, on=True)
+        assert opening.valves == both and opening.permits(office)
+        assert opening.override_room == "office" and not opening.permits({"living"})
     if not stuck:
-        ready = plan(p, 40, rooms, callers=both, confirmed=both)
+        ready = plan(p, 200, rooms, callers=both, confirmed=both, on=True)
         assert ready.override_room is None and ready.permits(both)
     else:
-        restore = plan(p, 205, rooms, callers=both, confirmed=office)
+        restore = plan(p, 200, rooms, callers=both, confirmed=office, on=True)
         assert restore.valves == office and restore.override_room == "office"
+        assert restore.permits(office)
         # A pending unsatisfied caller still does not justify repeatedly
         # stopping the boiler for a group that already failed to open.
         for now in range(220, 620, 15):
             held = plan(p, now, rooms, callers=both, confirmed=office, on=True)
             assert held.valves == office and held.permits(office)
+
+
+@pytest.mark.parametrize("original", ["office", "kitchen"])
+def test_wait_override_survives_partial_helper_becoming_a_caller_first(original):
+    p = CapacityPlanner()
+    rooms = [room("office", 1720, target=20.5, helper=1), room("kitchen", 3866, target=20.5, helper=1),
+             room("living", 3808, target=17, helper=1)]
+    pair = {"office", "kitchen"}
+    group = pair | {"living"}
+    plan(p, 0, rooms, callers={original}, confirmed=pair, minimum_w=6500)
+    initial = plan(p, 1800, rooms, callers={original}, confirmed=pair, minimum_w=6500)
+    assert initial.reason == "capacity_wait_override" and initial.valves == pair
+    promoted = plan(p, 1801, rooms, callers=pair, confirmed=pair, on=True, minimum_w=6500)
+    assert promoted.valves == pair and not promoted.helpers and promoted.permits(pair)
+    rooms[2] = replace(rooms[2], target=20.5)
+    opening = plan(p, 1802, rooms, callers=group, confirmed=pair, on=True, minimum_w=6500)
+    assert opening.override_room == original and opening.valves == group and opening.permits(pair)
+    assert opening.diagnostics["confirmed_w"] == 5586
+    normal = plan(p, 1810, rooms, callers=group, confirmed=group, on=True, minimum_w=6500)
+    assert normal.reason == "capacity_ready" and normal.diagnostics["confirmed_w"] == 9394
+    assert normal.override_room is None and not normal.permits(pair)
+
+
+def test_cancelled_group_can_return_but_cannot_bypass_a_real_shutdown():
+    p = CapacityPlanner()
+    rooms = [room("office", 3200, target=22), room("living", 3800, target=21)]
+    office, both = {"office"}, {"office", "living"}
+    assert plan(p, 0, rooms, confirmed=office).override_room == "office"
+    for now, callers in ((10, both), (15, office), (30, both)):
+        d = plan(p, now, rooms, callers=callers, confirmed=office, on=True)
+        assert d.valves == callers and d.permits(office)
+    stopped = plan(p, 31, rooms, callers=both, confirmed=office)
+    assert stopped.reason == "waiting_for_capacity_valves" and not stopped.permits(office)
+    assert plan(p, 60, rooms, callers=both, confirmed=both).reason == "capacity_ready"
 
 
 def test_invalid_input_pause_retains_only_ongoing_caller_wait():

@@ -208,7 +208,7 @@ async def test_deepening_deficit_keeps_the_existing_helper_opening_deadline(hass
         assert manager.is_on and commands(calls)[-1] == 75
 
 
-async def test_new_genuine_call_after_solo_rescue_restarts_only_with_the_confirmed_group(hass, rooms):
+async def test_new_genuine_call_joins_running_override_without_restarting_heat(hass, rooms):
     manager, office, kitchen, living, calls = rooms
     office.current_temperature = 18.9
     kitchen.current_temperature = living.current_temperature = 18
@@ -219,24 +219,25 @@ async def test_new_genuine_call_after_solo_rescue_restarts_only_with_the_confirm
         await evaluate(hass, manager)
         await timer.call_args.args[2](None)
         assert manager.is_on and commands(calls)[-1] == 75
+        calls.clear()
 
         # A scheduled setpoint increase makes the living room a genuine caller.
         living.target_temperature = 19
         await evaluate(hass, manager)
-        assert not manager.is_on and commands(calls)[-1] == 0
-        assert office.valve_open_percent == 100
-        await evaluate(hass, manager)
-        assert living.valve_open_percent == 100
+        assert manager.is_on and 0 not in commands(calls)
+        assert office.valve_open_percent == living.valve_open_percent == 100
         assert kitchen.valve_open_percent == 0
         living.boiler_pulse_valve_feedback = 0.6
         manager._nb_active_device_number_entity.native_value = 2
-        await evaluate(hass, manager)
-        assert timer.call_count == 1
+        await manager._keep_alive_boiler(None)
+        assert manager.is_on and commands(calls)[-1] == 75
+        assert manager.boiler_flow.pulse.diagnostics["capacity"]["override_room"] == office.entity_id
+        assert manager.boiler_flow.context_for(living)["boiler_active"] is False
         living.boiler_pulse_valve_feedback = 1.0
         await evaluate(hass, manager)
-        assert timer.call_count == 2
-        await timer.call_args.args[2](None)
-        assert manager.is_on and commands(calls)[-1] == 75
+        timer.assert_called_once()
+        assert manager.is_on and 0 not in commands(calls)
+        assert manager.boiler_flow.pulse.diagnostics["capacity"]["reason"] == "capacity_ready"
         assert not manager.boiler_flow.pulse.diagnostics["capacity"]["override_room"]
 
 

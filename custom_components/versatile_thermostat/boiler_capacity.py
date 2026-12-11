@@ -198,28 +198,29 @@ class CapacityDecision:
 @dataclass
 class _GroupOpening:
     deadline: float
-    requested: set[tuple[frozenset[str], frozenset[str]]]
+    requested: set[frozenset[str]]
 
 
 @dataclass
 class _SoloOverride:
     room: str
     reason: str
-    known_groups: set[tuple[frozenset[str], frozenset[str]]]
+    known_groups: set[frozenset[str]]
     heated: bool = False
-    opening_group: tuple[frozenset[str], frozenset[str]] | None = None
-    deadline: float | None = None
+    opening_group: frozenset[str] | None = None
+    deadline: float = 0
     handoff_target: float | None = None
 
-    def try_new_group(self, now, group, boiler_on):
-        """One travel window per new viable group during an established solo run."""
-        if self.opening_group != group or (self.deadline is not None and now >= self.deadline):
+    def try_new_group(self, now, group):
+        """Start the travel window with the first valve request, even while heating."""
+        if self.opening_group and now >= self.deadline:
+            self.known_groups.add(self.opening_group)
+        if not self.heated or not group or group in self.known_groups:
             self.opening_group = None
-            self.deadline = None
-        if self.heated and group and group not in self.known_groups:
+            self.deadline = 0
+        elif group != self.opening_group:
+            # A withdrawn request can return. Only a timed-out group failed.
             self.opening_group = group
-            self.known_groups.add(group)
-        if self.opening_group and not boiler_on and self.deadline is None:
             self.deadline = now + OPEN_TIMEOUT
         return bool(self.opening_group)
 
@@ -322,10 +323,11 @@ class CapacityPlanner:
         elif callers:
             reason = "waiting_for_capacity"
 
-        # If a new group could cover the minimum, pause solo heating first.
-        # Command the group after switch-off, then wait for full confirmations
-        # before starting again. A stuck group cannot trigger repeated OFF/ON.
-        offer = (callers, helpers) if enough_planned else None
+        # A confirmed group takes over immediately. Planned watts alone do
+        # not revoke a running override or authorize an ordinary start.
+        # The same valves are still moving when a helper becomes a caller.
+        # Switching roles must not reset their travel deadline.
+        offer = selected if enough_planned else None
         if enough_open or (self._solo and self._solo.room not in callers):
             self._solo = None
         if self._solo and offer and not self._solo.known_groups and not (self._solo.heated or boiler_on):
@@ -334,13 +336,12 @@ class CapacityPlanner:
             self._solo = None
         if offer and not enough_open and not self._solo and self._group_opening is None:
             self._group_opening = _GroupOpening(now + OPEN_TIMEOUT, set())
+        opening_group = False
+        continuing = (self._solo and boiler_on and previous and previous.override_room == self._solo.room
+                      and self._solo.room in confirmed)
         if self._solo:
-            if self._solo.try_new_group(now, offer, boiler_on):
-                reason = "waiting_for_capacity_valves"
-                if boiler_on:
-                    helpers = helpers & previous.helpers if previous else frozenset()
-                    selected = helpers.union([self._solo.room])
-            else:
+            opening_group = self._solo.try_new_group(now, offer)
+            if not opening_group or continuing:
                 override, reason = self._solo.room, self._solo.reason
         elif callers and not enough_open:
             def temperature_deficit(key):
@@ -366,10 +367,19 @@ class CapacityPlanner:
                     # known. Its presence alone must not interrupt the rescue.
                     known.add(offer)
                 self._solo = _SoloOverride(override, reason, known, handoff_target=rooms[override].handoff_target)
-        if override:
+        if override and opening_group:
+            # Do not shed a proven partial helper to make room for a valve
+            # that may never open. Re-select the smallest group on confirmation.
+            helpers |= previous.helpers & confirmed & dict(candidates).keys()
+            selected = callers | helpers
+        elif override:
             helpers = _partial_helpers(minimum_w - watts[override], candidates, confirmed,
                                        previous.helpers if previous else frozenset())
             selected = helpers.union([override])
+            if continuing:
+                # A helper can become a caller before the other targets
+                # update. Keep its existing flow path through that change.
+                selected |= previous.valves & callers & confirmed
         if self._solo or not offer or (enough_open and boiler_on):
             self._group_opening = None
         elif self._group_opening:

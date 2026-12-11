@@ -455,9 +455,9 @@ class PulseRuntime:
                                  handoff_targets={key: hint.target for key, hint in self._preheat_callers.items()})
         selected = offers.keys() & cap.helpers
         if cap.reason == "waiting_for_capacity_valves" or (cap.reason == "capacity_ready" and not self.boiler_on):
-            # The capacity planner breaks a solo call before commanding
-            # its adequate replacement group. Keep only this same offer
-            # and genuine caller through valve travel and the start delay.
+            # If a start is still pending or a run actually lost permission,
+            # keep the offer tied to its original caller through valve travel
+            # and the start delay. A live override needs no new start.
             self._handoff_hints = {key: offers[key] for key in selected}
             if self.boiler_on and previous and previous.override_room:
                 self._handoff_hints = offers.copy()
