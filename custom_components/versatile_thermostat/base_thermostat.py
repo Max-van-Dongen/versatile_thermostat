@@ -652,12 +652,18 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
 
     async def async_startup(self, central_configuration):
         """Triggered on startup, used to get old state and set internal states
-         accordingly. This is triggered by VTherm API"""
+        accordingly. This is triggered by VTherm API"""
+        if self._is_removed:
+            return
+
         write_event_log(_LOGGER, self, "Start up VTherm")
 
         # Issue #2087 - restore the inhibition (gate closed) before any manager or underlying
         # starts. set_inhibition / unset_inhibition are refused until this has run.
         old_state = await self.async_get_last_state()
+        # Removed while waiting: the managers stopped by the removal must stay stopped
+        if self._is_removed:
+            return
         self._startup_last_state = (old_state,)
         self._inhibition.restore_state(old_state)
 
@@ -673,6 +679,9 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         # start listening for all managers
         for manager in self._managers:
             await manager.start_listening()
+            if self._is_removed:
+                manager.stop_listening()
+                return
 
         await self.get_my_previous_state()
 
@@ -773,6 +782,21 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         # issue 1654 - initial state check should be done after the underlyings has come to life
         # await self._check_initial_state()
         self.reset_last_change_time_from_vtherm()
+        await self._refresh_central_boiler_active_devices()
+
+    async def _refresh_central_boiler_active_devices(self) -> None:
+        """Count initial demand skipped by the underlying initialization branch."""
+        if not self.is_used_by_central_boiler:
+            return
+        api = VersatileThermostatAPI.get_vtherm_api(self.hass)
+        if api is None:
+            return
+        manager = api.central_boiler_manager
+        if manager is None:
+            return
+        sensor = manager.nb_device_active_for_boiler_entity
+        if sensor is not None:
+            await sensor.calculate_nb_active_devices(None)
 
     def restore_specific_previous_state(self, old_state: State):
         """Should be overridden in each specific thermostat

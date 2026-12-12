@@ -84,6 +84,7 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
         self._last_regulation_change = None  # NowClass.get_now(hass)
         self._sync_entity_list: list[str] = []
         self._sync_with_calibration: bool = False
+        self._last_device_temp_sync: dict[str, tuple[float, datetime]] = {}
 
         # super.__init__ calls post_init at the end. So it must be called after regulation initialization
         super().__init__(hass, unique_id, name, entry_infos)
@@ -1252,6 +1253,10 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
             _LOGGER.debug("%s - async_control_heating is called but the entity is not initialized yet. Skip the cycle", self)
             return False
 
+        # A stable room temperature fires no event. Refresh each device independently.
+        if self.has_sync_entities:
+            await self.synchronize_device_temperature(only_if_due=True)
+
         # Check if we need to auto start/stop the Vtherm
         old_stop = self.auto_start_stop_manager.is_auto_stop_detected
         new_stop = await self.auto_start_stop_manager.refresh_state()
@@ -1295,13 +1300,14 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
 
         ret = await super()._async_temperature_changed(event)
 
-        # Synchronize the device temperature if needed
-        await self.synchronize_device_temperature()
+        # The base handler may have skipped the control cycle or already synced this reading.
+        if self.has_sync_entities:
+            await self.synchronize_device_temperature(only_if_due=True)
 
         return ret
 
-    async def synchronize_device_temperature(self):
-        """Synchronize the device temperature by sending the offset calibration"""
+    async def synchronize_device_temperature(self, *, only_if_due: bool = False):
+        """Write a fresh room temperature or calibration offset to each configured device."""
 
         if not self.has_sync_entities:
             return
@@ -1312,7 +1318,14 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
             _LOGGER.debug("%s - VTherm is not ready. Skip the device temperature synchronization", self)
             return
 
+        room_temp = self.current_temperature
+        if room_temp is None:
+            return
+        now = self.now
         for idx, sync_entity_id in enumerate(self._sync_entity_list):
+            last_sync = self._last_device_temp_sync.get(sync_entity_id)
+            if only_if_due and last_sync and last_sync[0] == room_temp and (now - last_sync[1]).total_seconds() < SYNC_DEVICE_TEMP_REFRESH_SEC:
+                continue
             sync_entity_state = self._hass.states.get(sync_entity_id)
             if not sync_entity_state:
                 _LOGGER.warning(
@@ -1320,6 +1333,9 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                     self,
                     sync_entity_id,
                 )
+                continue
+
+            if sync_entity_state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
                 continue
 
             under = self.underlying_entity(idx)
@@ -1342,6 +1358,9 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                 min_sync_entity = sync_entity_state.attributes.get("min")
                 max_sync_entity = sync_entity_state.attributes.get("max")
                 step_sync_entity = sync_entity_state.attributes.get("step") or 0.1  # default step is 0.1
+                if min_sync_entity is None or max_sync_entity is None:
+                    # The number can appear before its limits are available at startup.
+                    continue
 
                 # save the min, max and step
                 under.set_min_max_step_sync_entity(
@@ -1350,13 +1369,12 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                     step_sync_entity,
                 )
 
-            room_temp = self.current_temperature
             if self._sync_with_calibration:
                 # send offset_calibration to the difference between target temp and local temp
                 offset = None
                 local_temp = under.underlying_current_temperature
                 current_offset = get_safe_float(self._hass, sync_entity_id)
-                if local_temp is not None and room_temp is not None and current_offset is not None:
+                if local_temp is not None and current_offset is not None:
                     val = round_to_nearest(room_temp - (local_temp - current_offset), step_sync_entity)
                     offset = min(max_sync_entity, max(min_sync_entity, val))
 
@@ -1369,9 +1387,10 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                         current_offset,
                         offset,
                     )
-                    if offset != current_offset:
-                        await under.send_value_to_number(sync_entity_id, offset)
-            elif room_temp is not None:
+                    val = offset if offset != current_offset else None
+                else:
+                    continue
+            else:
                 # Send the new temperature directly
                 val = round_to_nearest(room_temp, step_sync_entity)
                 val = min(max_sync_entity, max(min_sync_entity, val))
@@ -1382,7 +1401,13 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                     room_temp,
                     val,
                 )
-                await under.send_value_to_number(sync_entity_id, val)
+            if val is not None:
+                try:
+                    await under.send_value_to_number(sync_entity_id, val)
+                except HomeAssistantError as err:
+                    _LOGGER.warning("%s - Cannot synchronize device temperature for %s: %s", self, sync_entity_id, err)
+                    continue
+            self._last_device_temp_sync[sync_entity_id] = (room_temp, now)
 
     @property
     def has_sync_entities(self) -> bool:

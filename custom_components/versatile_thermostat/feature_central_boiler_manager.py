@@ -348,8 +348,9 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
             await self.refresh_central_boiler_custom_attributes()
 
         if not active:
+            # A new request must wait for the full activation delay.
             self._activation_delay_elapsed = False
-            if self._boiler_flow.pulse and self._call_later_handle:
+            if self._call_later_handle:
                 self._call_later_handle()
                 self._call_later_handle = None
 
@@ -377,11 +378,6 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
                     else:
                         await _activate_later(None)
                 else:
-                    # Cancel any pending activation
-                    if self._call_later_handle:
-                        self._call_later_handle()
-                        self._call_later_handle = None
-
                     write_event_log(
                         _LOGGER,
                         self,

@@ -59,6 +59,14 @@ The paired implementation is tested with Home Assistant 2026.11.0. The SmartPI
 upstream regression suite is additionally run against its pinned 2026.8.2 test
 environment. This fork is based on VTherm 10.6.6 and SmartPI 0.6.6.
 
+## Startup and temperature updates
+
+VTherm counts active devices when it starts or reloads. If heat demand ends
+during the boiler activation delay, the next request waits the full delay again.
+When device temperature synchronization is enabled, VTherm refreshes a stable
+room reading on the first control cycle after 30 minutes. An offline number
+entity can catch up on a later cycle without blocking the other devices.
+
 ## Configure
 
 In **VTherm's central configuration > Central boiler**, enable coordinated boiler
