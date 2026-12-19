@@ -71,6 +71,7 @@ from .feature_power_manager import FeaturePowerManager
 from .feature_motion_manager import FeatureMotionManager
 from .feature_window_manager import FeatureWindowManager
 from .feature_safety_manager import FeatureSafetyManager
+from .feature_temperature_watchdog import FeatureTemperatureWatchdog
 from .feature_auto_start_stop_manager import FeatureAutoStartStopManager
 from .feature_lock_manager import FeatureLockManager
 from .feature_timed_preset_manager import FeatureTimedPresetManager
@@ -235,6 +236,7 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         self._motion_manager: FeatureMotionManager = FeatureMotionManager(self, hass)
         self._window_manager: FeatureWindowManager = FeatureWindowManager(self, hass)
         self._safety_manager: FeatureSafetyManager = FeatureSafetyManager(self, hass)
+        self._temperature_watchdog_manager = FeatureTemperatureWatchdog(self, hass)
         # Auto start/stop is only for over_climate
         self._auto_start_stop_manager: FeatureAutoStartStopManager | None = None
         self._lock_manager: FeatureLockManager = FeatureLockManager(self, hass)
@@ -248,6 +250,7 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         self.register_manager(self._motion_manager)
         self.register_manager(self._window_manager)
         self.register_manager(self._safety_manager)
+        self.register_manager(self._temperature_watchdog_manager)
         self.register_manager(self._lock_manager)
         self.register_manager(self._timed_preset_manager)
         self.register_manager(self._heating_failure_detection_manager)
@@ -666,6 +669,7 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
             return
         self._startup_last_state = (old_state,)
         self._inhibition.restore_state(old_state)
+        self._temperature_watchdog_manager.restore_state(old_state)
 
         _LOGGER.debug("%s - Calling async_startup_internal", self)
         # need_write_state = False
@@ -1311,6 +1315,16 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
     def safety_manager(self) -> FeatureSafetyManager | None:
         """Get the safety manager"""
         return self._safety_manager
+
+    @property
+    def temperature_watchdog_manager(self) -> FeatureTemperatureWatchdog:
+        """The independent room temperature report watchdog."""
+        return self._temperature_watchdog_manager
+
+    @property
+    def is_temperature_sensor_stale(self) -> bool:
+        """A heating timeout excludes this room until its sensor reports again."""
+        return self._temperature_watchdog_manager.is_detected
 
     @property
     def auto_start_stop_manager(self) -> FeatureAutoStartStopManager | None:

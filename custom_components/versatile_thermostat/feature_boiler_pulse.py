@@ -107,6 +107,9 @@ class PulseRuntime:
             key = zone.entity_id
             hint = self._hints.get(key)
             waking = self.wake.owns(key)
+            if getattr(zone, "is_temperature_sensor_stale", False) is True:
+                self.excluded_zones[key] = "temperature_sensor_timeout"
+                continue
             if str(zone.hvac_mode) == "off":
                 if candidate := self._scheduled_off_candidate(zone, hint, now_wall):
                     inputs.append(candidate)
@@ -745,6 +748,11 @@ class PulseRuntime:
 
     def context_for(self, zone, context):
         key = zone.entity_id
+        if getattr(zone, "is_temperature_sensor_stale", False) is True:
+            # A local safety stop can precede recalculation of the shared plan.
+            return {**(context or {}), "version": 1, "observed_at": self.observed_at,
+                    "pulse_opening": 0.0, "boiler_active": False, "learning_allowed": False,
+                    "reason": "temperature_sensor_timeout"}
         opening = self.openings.get(key)
         selected = self.capacity.decision if self.capacity else None
         if opening and selected and selected.override_room and key in selected.helpers:

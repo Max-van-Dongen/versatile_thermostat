@@ -8,6 +8,7 @@ from vtherm_api.log_collector import get_vtherm_logger
 from typing import Optional, TYPE_CHECKING, Any
 from .const import (
     HVAC_OFF_REASON_SAFETY,
+    HVAC_OFF_REASON_TEMPERATURE_SENSOR_TIMEOUT,
     HVAC_OFF_REASON_MANUAL,
     HVAC_OFF_REASON_WINDOW_DETECTION,
     HVAC_OFF_REASON_AUTO_START_STOP,
@@ -125,6 +126,11 @@ class StateManager:
             self._current_state.set_hvac_mode(VThermHvacMode_OFF)
             vtherm.set_hvac_off_reason(HVAC_OFF_REASON_INHIBITION)
             vtherm.set_hvac_mode_reason(HVAC_OFF_REASON_INHIBITION)
+
+        elif getattr(vtherm, "is_temperature_sensor_stale", False) is True:
+            self._current_state.set_hvac_mode(VThermHvacMode_OFF)
+            vtherm.set_hvac_off_reason(HVAC_OFF_REASON_TEMPERATURE_SENSOR_TIMEOUT)
+            vtherm.set_hvac_mode_reason(HVAC_OFF_REASON_TEMPERATURE_SENSOR_TIMEOUT)
 
         # then check central mode and safety
         elif vtherm.last_central_mode == CENTRAL_MODE_STOPPED:

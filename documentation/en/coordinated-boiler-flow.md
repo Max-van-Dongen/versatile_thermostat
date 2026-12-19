@@ -67,6 +67,52 @@ When device temperature synchronization is enabled, VTherm refreshes a stable
 room reading on the first control cycle after 30 minutes. An offline number
 entity can catch up on a later cycle without blocking the other devices.
 
+### Room temperature report watchdog
+
+Starting with VTherm **10.6.6.post28**, every room with a configured temperature
+sensor automatically gets an independent **20-minute heating watchdog**. It also
+works when coordinated boiler flow is disabled.
+
+- The first `heating` action starts a 20-minute deadline. An old cached sample
+  does not take away this first grace period.
+- Each fresh valid report from the configured room temperature sensor renews the
+  deadline. A reported value can be unchanged. Thermostat publications, target or
+  preset changes, outdoor readings and a separate device `last_seen` do not count.
+- A same-value sensor update that only changes metadata does not count. Neither
+  do missing, `unknown`, `unavailable`, nonfinite or explicitly restored readings.
+- If the deadline expires while heating, VTherm sets that room's requested mode
+  to **Off** and applies the ordinary underlying shutdown commands, including when
+  the room's user controls are locked. The room is also excluded from capacity
+  helpers, scheduled preheating and old pulse openings while the fault is active.
+- Home Assistant receives a persistent notification naming the room and sensor.
+  A stable notification ID avoids repeated warnings for the same fault. This is
+  an in-app notification; it does not configure a mobile push service.
+- If a shutdown command fails, VTherm still cancels the old heating cycle and
+  attempts to stop the other actuators. The warning explicitly says that physical
+  shutdown has not been confirmed. The fault stays active until a fresh report
+  arrives and the failed shutdown can be retried successfully.
+- A fresh valid report clears the fault but leaves the requested mode Off. A
+  subsequent user or schedule command can resume heating. A heat request made
+  while the fault was active is not replayed automatically on recovery.
+
+Brief idle intervals preserve the report deadline. An idle room is not stopped
+just because that deadline passes, but it cannot resume heating on the same
+stale sample. Switching the room Off ends its heating session. The deadline and
+fault are restored across a reload or restart; unloading cancels the listeners
+and timer. Other rooms keep their own requests and ordinary boiler coordination.
+
+The thermostat's `temperature_watchdog` attributes expose the source sensor,
+timeout, heating start, last valid report, deadline, fault time and any shutdown
+failure. Its off reason
+is `hvac_off_temperature_sensor_timeout` while the fault is active.
+
+The watchdog observes reports reaching Home Assistant's state machine. An MQTT
+integration can suppress identical payloads before writing a state. If stable
+values need to count as live reports, the source MQTT sensor must publish those
+updates, for example with `force_update` enabled. VTherm does not change that
+sensor configuration. A template periodically republishing a cached temperature
+is also not proof of a new physical measurement.
+
 ## Configure
 
 In **VTherm's central configuration > Central boiler**, enable coordinated boiler
@@ -350,7 +396,9 @@ the lower limit qualifies immediately. After a temperature cutoff, that room
 waits at least three minutes before requesting a new pulse at the same target,
 even if the boiler had not yet activated.
 
-Pulse control accepts the thermostat's last room temperature report for 24 hours,
+The independent 20-minute heating watchdog above takes priority over pulse
+eligibility. For idle-room planning, pulse control accepts the thermostat's last
+room temperature report for 24 hours,
 including a report exactly 24 hours old. After that, the card marks the report
 as stale until the thermostat receives a fresh one. A room already in
 thermostat safety mode follows its safety settings. A room with an expired

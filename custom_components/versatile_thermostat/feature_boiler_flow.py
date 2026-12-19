@@ -92,6 +92,8 @@ class BoilerFlowManager:
                 continue
             if getattr(zone, "is_overpowering_detected", False) is True:
                 continue
+            if getattr(zone, "is_temperature_sensor_stale", False) is True:
+                continue
             algo = getattr(zone, "prop_algorithm", None)
             compatible = getattr(algo, "boiler_flow_protocol", None) == 1
             if not compatible:

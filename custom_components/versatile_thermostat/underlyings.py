@@ -600,6 +600,9 @@ class UnderlyingSwitch(UnderlyingEntity):
     async def turn_on(self):
         """Turn heater toggleable device on."""
         self._keep_alive.cancel()  # Cancel early to avoid a turn_on/turn_off race condition
+        if getattr(self._thermostat, "is_temperature_sensor_stale", False) is True:
+            # An old PWM tick or keep-alive must not restart a timed-out room.
+            return False
         if self.is_command_blocked(self._domain, self._on_command.get("command")):
             return False
         _LOGGER.debug("%s - Starting underlying entity %s", self, self._entity_id)

@@ -24,6 +24,7 @@ def guarded(zone):
     """Window, power, inhibition and safety controls take priority over boiler requests."""
     return (getattr(zone, "is_overpowering_detected", False) is True
             or getattr(zone, "is_inhibited", False) is True
+            or getattr(zone, "is_temperature_sensor_stale", False) is True
             or ("on" in (getattr(zone, "window_state", None), getattr(zone, "window_auto_state", None))
                 and not getattr(zone, "is_window_bypass", False))
             or getattr(zone, "_safety_state", False) is True

@@ -1,5 +1,7 @@
 > **Custom coordinated-flow fork:** Install both forks and see the [setup and control logic](https://github.com/Max-van-Dongen/versatile_thermostat/blob/main/documentation/en/coordinated-boiler-flow.md). This adds opt-in boiler water-temperature control with matching SmartPI valve compensation. Existing installations keep their behavior until enabled.
 
+> **Room sensor safeguard in 10.6.6.post28:** Each room automatically stops heating and raises a Home Assistant notification if its temperature sensor sends no valid report for 20 minutes during heating. See the [watchdog behavior and sensor reporting requirements](documentation/en/coordinated-boiler-flow.md#room-temperature-report-watchdog).
+
 [![GitHub Release][releases-shield]][releases]
 [![GitHub Activity][commits-shield]][commits]
 [![License][license-shield]](LICENSE)
