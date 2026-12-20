@@ -42,6 +42,7 @@ from .commons import MockSwitch, create_thermostat, register_mock_entity
 
 pytestmark = pytest.mark.freeze_time("2026-03-01 12:00:00+00:00")
 
+WATCHDOG_TIMEOUT_SEC = 35 * 60
 NOTIFICATIONS = "homeassistant.components.persistent_notification.async_create"
 TEMPERATURE_ATTRIBUTES = {"unit_of_measurement": UnitOfTemperature.CELSIUS}
 
@@ -166,16 +167,25 @@ async def room_factory(hass: HomeAssistant):
     await hass.async_block_till_done()
 
 
-async def test_silence_stops_at_exact_twenty_minutes_without_a_control_tick(
+async def test_silence_stops_at_exactly_35_minutes_without_a_control_tick(
     hass, freezer, room_factory,
 ):
     """The independent deadline must fire even if the whole room stops updating."""
-    assert TEMPERATURE_WATCHDOG_TIMEOUT_SEC == 1200
+    assert TEMPERATURE_WATCHDOG_TIMEOUT_SEC == WATCHDOG_TIMEOUT_SEC
     room = await room_factory()
+    state = hass.states.get(room.thermostat.entity_id)
+    assert state.attributes[ATTR_TEMPERATURE_WATCHDOG]["timeout_seconds"] == WATCHDOG_TIMEOUT_SEC
     with patch(NOTIFICATIONS, return_value=None) as notify:
-        await advance(hass, freezer, 1199)
+        await advance(hass, freezer, 20 * 60)
         assert not room.manager.is_detected
+        assert room.thermostat.hvac_action == HVACAction.HEATING
+        notify.assert_not_called()
+
+        await advance(hass, freezer, 15 * 60 - 1)
+        assert not room.manager.is_detected
+        assert room.thermostat.hvac_action == HVACAction.HEATING
         room.thermostat.update_states.assert_not_awaited()
+        notify.assert_not_called()
 
         await advance(hass, freezer, 1)
         assert room.manager.is_detected
@@ -186,12 +196,13 @@ async def test_silence_stops_at_exact_twenty_minutes_without_a_control_tick(
         notify.assert_called_once()
         assert room.sensor_id in notify.call_args.args[1]
         assert room.thermostat.name in notify.call_args.args[1]
+        assert "35 minutes" in notify.call_args.args[1]
         assert notify.call_args.kwargs["notification_id"]
 
         # Repeated refreshes and climate publications cannot duplicate the warning.
         await room.manager.refresh_state()
         room.write_state(temperature=23)
-        await advance(hass, freezer, 2400)
+        await advance(hass, freezer, 2 * WATCHDOG_TIMEOUT_SEC)
         assert room.manager.is_detected
         notify.assert_called_once()
 
@@ -204,7 +215,7 @@ async def test_valid_sensor_report_renews_deadline_including_unchanged_values(
 ):
     room = await room_factory()
     original_changed = hass.states.get(room.sensor_id).last_changed
-    await advance(hass, freezer, 1199)
+    await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 1)
     await room.report(value, force_update=force_update)
     reported = hass.states.get(room.sensor_id)
     assert reported.last_reported == dt_util.utcnow()
@@ -214,7 +225,7 @@ async def test_valid_sensor_report_renews_deadline_including_unchanged_values(
 
     await advance(hass, freezer, 1)
     assert not room.manager.is_detected
-    await advance(hass, freezer, 1198)
+    await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 2)
     assert not room.manager.is_detected
     await advance(hass, freezer, 1)
     assert room.manager.is_detected
@@ -228,7 +239,7 @@ async def test_non_measurement_updates_do_not_postpone_timeout(
     hass, freezer, room_factory, event_kind,
 ):
     room = await room_factory()
-    await advance(hass, freezer, 1199)
+    await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 1)
     if event_kind == "restored":
         await room.report("17.2", restored=True)
     elif event_kind == "removed":
@@ -266,19 +277,20 @@ async def test_first_heating_action_starts_a_full_grace_period(
     await advance(hass, freezer, 7200)
     assert not room.manager.is_detected
     await room.publish(HVACAction.HEATING, mode=VThermHvacMode_HEAT)
-    await advance(hass, freezer, 1199)
+    await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 1)
     assert not room.manager.is_detected
     await advance(hass, freezer, 1)
     assert room.manager.is_detected
 
 
-async def test_idle_does_not_grant_another_twenty_minutes_when_heating_resumes(
+async def test_short_idle_does_not_reset_an_expired_heating_deadline(
     hass, freezer, room_factory,
 ):
     room = await room_factory()
-    await advance(hass, freezer, 600)
+    await advance(hass, freezer, 25 * 60)
     await room.publish(HVACAction.IDLE)
-    await advance(hass, freezer, 900)
+    # Pass the report deadline while staying below the 20-minute idle limit.
+    await advance(hass, freezer, 15 * 60)
     assert not room.manager.is_detected
     room.thermostat.update_states.assert_not_awaited()
 
@@ -297,10 +309,10 @@ async def test_a_valid_report_while_idle_protects_the_next_heating_period(
     await room.publish(HVACAction.IDLE)
     await advance(hass, freezer, 600)
     await room.report()
-    await advance(hass, freezer, 599)
+    await advance(hass, freezer, 10 * 60 - 1)
     await room.publish(HVACAction.HEATING)
     assert not room.manager.is_detected
-    await advance(hass, freezer, 600)
+    await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 10 * 60)
     assert not room.manager.is_detected
     await advance(hass, freezer, 1)
     assert room.manager.is_detected
@@ -311,14 +323,14 @@ async def test_actual_off_cancels_the_session_and_a_later_heat_has_a_new_deadlin
 ):
     room = await room_factory()
     with patch(NOTIFICATIONS, return_value=None) as notify:
-        await advance(hass, freezer, 1199)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 1)
         await room.publish(HVACAction.OFF, mode=VThermHvacMode_OFF)
         await advance(hass, freezer, 7200)
         assert not room.manager.is_detected
         notify.assert_not_called()
 
         await room.publish(HVACAction.HEATING, mode=VThermHvacMode_HEAT)
-        await advance(hass, freezer, 1199)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 1)
         assert not room.manager.is_detected
         await advance(hass, freezer, 1)
         assert room.manager.is_detected
@@ -330,7 +342,7 @@ async def test_recovery_requires_a_new_valid_report_and_never_resumes_stale_dema
 ):
     room = await room_factory()
     with patch(NOTIFICATIONS, return_value=None) as notify:
-        await advance(hass, freezer, 1200)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC)
         first_id = notify.call_args.kwargs["notification_id"]
         assert room.manager.is_detected
 
@@ -348,13 +360,13 @@ async def test_recovery_requires_a_new_valid_report_and_never_resumes_stale_dema
         assert room.thermostat.requested_state.hvac_mode == VThermHvacMode_OFF
         assert room.thermostat.hvac_action == HVACAction.OFF
         notify.assert_called_once()
-        await advance(hass, freezer, 1200)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC)
         assert not room.manager.is_detected
 
         # A later independent fault reuses the room's notification instead of
         # creating a new permanent notification for every incident.
         await room.publish(HVACAction.HEATING, mode=VThermHvacMode_HEAT)
-        await advance(hass, freezer, 1200)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC)
         assert room.manager.is_detected
         assert notify.call_count == 2
         assert notify.call_args.kwargs["notification_id"] == first_id
@@ -366,14 +378,14 @@ async def test_rooms_keep_independent_deadlines_and_notification_ids(
     office = await room_factory(name="office")
     bedroom = await room_factory(name="bedroom")
     with patch(NOTIFICATIONS, return_value=None) as notify:
-        await advance(hass, freezer, 1199)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 1)
         await bedroom.report()
         await advance(hass, freezer, 1)
         assert office.manager.is_detected
         assert not bedroom.manager.is_detected
         assert bedroom.thermostat.requested_state.hvac_mode == VThermHvacMode_HEAT
         bedroom.thermostat.update_states.assert_not_awaited()
-        await advance(hass, freezer, 1199)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 1)
         assert bedroom.manager.is_detected
         assert notify.call_count == 2
         assert len({call.kwargs["notification_id"] for call in notify.call_args_list}) == 2
@@ -383,7 +395,7 @@ async def test_reload_preserves_the_original_silence_deadline(
     hass, freezer, room_factory,
 ):
     room = await room_factory()
-    await advance(hass, freezer, 1190)
+    await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 10)
     saved = room.saved_state()
     room.manager.stop_listening()
     replacement = await room_factory(restore=saved)
@@ -402,7 +414,7 @@ async def test_reload_accounts_for_real_reports_during_the_subscription_gap(
     room = await room_factory()
     await advance(hass, freezer, 600)
     await room.report()
-    await advance(hass, freezer, 590)
+    await advance(hass, freezer, 10 * 60 - 10)
     saved = room.saved_state()
     room.manager.stop_listening()
 
@@ -416,14 +428,17 @@ async def test_reload_accounts_for_real_reports_during_the_subscription_gap(
     await advance(hass, freezer, 5)
     replacement = await room_factory(restore=saved)
 
-    await advance(hass, freezer, 599)
+    # The pre-unload report is now 10 minutes old.
+    await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 10 * 60 - 1)
     assert not replacement.manager.is_detected
     await advance(hass, freezer, 1)
     if gap_update == "metadata_only":
         assert replacement.manager.is_detected
     else:
         assert not replacement.manager.is_detected
-        await advance(hass, freezer, 594)
+        # A real report arrived 5 seconds before reload, 595 seconds later
+        # than the pre-unload report. Its own deadline moves by that interval.
+        await advance(hass, freezer, 595 - 1)
         assert not replacement.manager.is_detected
         await advance(hass, freezer, 1)
         assert replacement.manager.is_detected
@@ -434,7 +449,7 @@ async def test_reload_preserves_latched_fault_until_a_fresh_report(
 ):
     room = await room_factory()
     with patch(NOTIFICATIONS, return_value=None) as notify:
-        await advance(hass, freezer, 1200)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC)
         saved = room.saved_state()
         room.manager.stop_listening()
         replacement = await room_factory(
@@ -456,7 +471,7 @@ async def test_report_during_not_ready_restore_defers_recovery_and_discards_save
 ):
     """Recovery must wait until restoring the old requested mode has finished."""
     room = await room_factory()
-    await advance(hass, freezer, 1200)
+    await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC)
     assert room.manager.is_detected
     saved = room.saved_state()
     room.manager.stop_listening()
@@ -487,15 +502,15 @@ async def test_unload_removes_timer_and_sensor_and_climate_listeners(
 ):
     room = await room_factory()
     if already_tripped:
-        await advance(hass, freezer, 1200)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC)
     room.manager.stop_listening()
     assert not room.manager._active_listener
     room.thermostat.update_states.reset_mock()
     with patch(NOTIFICATIONS, return_value=None) as notify:
-        await advance(hass, freezer, 1201)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC + 1)
         await room.report("17.1")
         await room.publish(HVACAction.HEATING, mode=VThermHvacMode_HEAT)
-        await advance(hass, freezer, 1201)
+        await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC + 1)
         assert room.manager.is_detected is already_tripped
         room.thermostat.update_states.assert_not_awaited()
         notify.assert_not_called()
@@ -579,7 +594,7 @@ async def test_timeout_turns_off_real_switch_and_recovery_keeps_requested_off(
         entity.lock_manager.change_lock_state(locked)
 
         with patch(NOTIFICATIONS, return_value=None) as notify:
-            await advance(hass, freezer, 1199)
+            await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 1)
             assert fake_underlying_switch.is_on
             assert not entity.is_temperature_sensor_stale
             await advance(hass, freezer, 1)
@@ -659,7 +674,9 @@ async def test_failed_off_still_stops_other_actuators_and_cancels_the_old_cycle(
             patch.object(entity, "_refresh_central_boiler_active_devices", new_callable=AsyncMock) as refresh_central,
             patch(NOTIFICATIONS, return_value=None) as notify,
         ):
-            await advance(hass, freezer, 1199)
+            await advance(hass, freezer, WATCHDOG_TIMEOUT_SEC - 1)
+            assert not entity.is_temperature_sensor_stale
+            assert all(switch.is_on for switch in switches)
             await advance(hass, freezer, 1)
             assert entity.is_temperature_sensor_stale
             assert entity.requested_state.hvac_mode == VThermHvacMode_OFF
@@ -674,6 +691,7 @@ async def test_failed_off_still_stops_other_actuators_and_cancels_the_old_cycle(
             assert hass.states.get(entity.entity_id).attributes[ATTR_TEMPERATURE_WATCHDOG]["shutdown_failed"] is True
             notify.assert_called_once()
             warning = notify.call_args.args[1].lower()
+            assert "35 minutes" in warning
             assert "fail" in warning or "could not" in warning
             assert "off" in warning or "stop" in warning
 

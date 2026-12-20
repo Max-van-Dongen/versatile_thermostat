@@ -69,15 +69,15 @@ entity can catch up on a later cycle without blocking the other devices.
 
 ### Room temperature report watchdog
 
-Starting with VTherm **10.6.6.post28**, every room with a configured temperature
-sensor automatically gets an independent **20-minute heating watchdog**. It also
-works when coordinated boiler flow is disabled.
+Every room with a configured temperature sensor has its own watchdog, even when
+coordinated boiler flow is disabled. VTherm **10.6.6.post30** increases the
+sensor report timeout from 20 to **35 minutes**.
 
-- The first `heating` action starts a 20-minute deadline. An old cached sample
+- The first `heating` action starts a 35-minute deadline. An old cached sample
   does not take away this first grace period.
-- Each fresh valid report from the configured room temperature sensor renews the
-  deadline. A reported value can be unchanged. Thermostat publications, target or
-  preset changes, outdoor readings and a separate device `last_seen` do not count.
+- Each valid report from the configured room sensor restarts the 35-minute
+  timer, even if the temperature is unchanged. Thermostat publications, target
+  or preset changes, outdoor readings and a separate device `last_seen` do not count.
 - A same-value sensor update that only changes metadata does not count. Neither
   do missing, `unknown`, `unavailable`, nonfinite or explicitly restored readings.
 - If the deadline expires while heating, VTherm sets that room's requested mode
@@ -86,7 +86,7 @@ works when coordinated boiler flow is disabled.
   helpers, scheduled preheating and old pulse openings while the fault is active.
 - Home Assistant receives a persistent notification naming the room and sensor.
   A stable notification ID avoids repeated warnings for the same fault. This is
-  an in-app notification; it does not configure a mobile push service.
+  in-app notification. It does not configure a mobile push service.
 - If a shutdown command fails, VTherm still cancels the old heating cycle and
   attempts to stop the other actuators. The warning explicitly says that physical
   shutdown has not been confirmed. The fault stays active until a fresh report
@@ -95,26 +95,27 @@ works when coordinated boiler flow is disabled.
   subsequent user or schedule command can resume heating. A heat request made
   while the fault was active is not replayed automatically on recovery.
 
-Brief idle intervals preserve the report deadline. An idle room is not stopped
-just because that deadline passes; resuming the same session with an expired
-deadline stops it. Starting with **10.6.6.post29**, **20 continuous minutes without
-heating** end that session, even if the thermostat stays in Heat mode. The next
-heating action gets a full new 20-minute grace period. Repeated thermostat writes,
-sensor reports and changes between `idle` and `off` actions do not restart the
-inactivity clock. This prevents a morning start from inheriting an expired timer
-from an earlier run, while short duty-cycle pauses cannot evade the watchdog.
+Brief idle intervals preserve the report deadline. If the deadline passes while
+the room is idle, the watchdog stops heating when the same session resumes.
+**20 continuous minutes without heating** end that session, even if the thermostat
+stays in Heat mode. The next heating action gets a full 35 minutes for its first
+report. Repeated thermostat writes, sensor reports and changes between `idle`
+and `off` actions do not restart the inactivity clock. A morning start therefore
+gets a fresh deadline, while short pauses cannot reset the watchdog.
 
 Switching the room's mode Off also ends its heating session immediately. The
-deadline, inactivity start and fault are restored across a reload or restart;
-unloading cancels the listeners and timer. On upgrade from post28, an untripped
-saved inactive session without an inactivity timestamp is discarded. An active
-heating deadline or latched fault remains protected. Other rooms keep their own
-requests and ordinary boiler coordination.
+deadline, inactivity start and fault are restored across a reload or restart.
+Unloading cancels the listeners and timer. When upgrading an active session,
+VTherm counts the 35 minutes from the heating start or the last valid report,
+whichever came later. Existing faults stay active until a valid report arrives.
+On upgrade from post28, VTherm discards an untripped inactive session without an
+inactivity timestamp. Other rooms keep their own requests and ordinary boiler
+coordination.
 
 The thermostat's `temperature_watchdog` attributes expose the source sensor,
-timeout, heating start, inactivity start, last valid report, deadline, fault time and any shutdown
-failure. Its off reason
-is `hvac_off_temperature_sensor_timeout` while the fault is active.
+timeout, heating start, inactivity start, last valid report, deadline, fault
+time and any shutdown failure. Its off reason is
+`hvac_off_temperature_sensor_timeout` while the fault is active.
 
 The watchdog observes reports reaching Home Assistant's state machine. An MQTT
 integration can suppress identical payloads before writing a state. If stable
@@ -406,7 +407,7 @@ the lower limit qualifies immediately. After a temperature cutoff, that room
 waits at least three minutes before requesting a new pulse at the same target,
 even if the boiler had not yet activated.
 
-The independent 20-minute heating watchdog above takes priority over pulse
+The independent 35-minute heating watchdog above takes priority over pulse
 eligibility. For idle-room planning, pulse control accepts the thermostat's last
 room temperature report for 24 hours,
 including a report exactly 24 hours old. After that, the card marks the report

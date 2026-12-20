@@ -21,16 +21,18 @@ from .const import CONF_TEMP_SENSOR
 from .vtherm_hvac_mode import VThermHvacMode_OFF
 
 _LOGGER = get_vtherm_logger(__name__)
-TEMPERATURE_WATCHDOG_TIMEOUT_SEC = 20 * 60
+TEMPERATURE_WATCHDOG_TIMEOUT_SEC = 35 * 60
+_REPORT_TIMEOUT = timedelta(seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC)
+_SESSION_IDLE_LIMIT = timedelta(minutes=20)
 ATTR_TEMPERATURE_WATCHDOG = "temperature_watchdog"
 
 
 class FeatureTemperatureWatchdog(BaseFeatureManager):
     """Use a separate report clock, independent of thermostat and device activity.
 
-    A heating session gets twenty minutes for its first report. Each valid report
+    A heating session gets 35 minutes for its first report. Each valid report
     renews that deadline. Brief idle periods do not start a new grace period,
-    but twenty continuous minutes without heating end the old session.
+    but 20 continuous minutes without heating end the old session.
     A timeout disables the room until its sensor reports again, and recovery
     leaves its requested mode OFF so stale demand cannot resume by itself.
     """
@@ -99,7 +101,7 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
                 or (self._last_valid_report and reported <= self._last_valid_report)):
             return
         self._last_valid_report = reported
-        self._deadline = reported + timedelta(seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC)
+        self._deadline = reported + _REPORT_TIMEOUT
 
     def stop_listening(self):
         self._running = False
@@ -141,9 +143,7 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
         if self._detected:
             self.hass.async_create_task(self._recover())
         elif self._heating_started_at:
-            self._deadline = max(reported, self._heating_started_at) + timedelta(
-                seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC,
-            )
+            self._deadline = max(reported, self._heating_started_at) + _REPORT_TIMEOUT
             self._arm_deadline()
         self._publish()
 
@@ -171,23 +171,20 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
             if self._inactive_since is None:
                 self._inactive_since = now
                 self._publish()
-            if now >= self._inactive_since + timedelta(seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC):
+            if now >= self._inactive_since + _SESSION_IDLE_LIMIT:
                 self._end_session()
                 return
             self._arm_deadline()
             return
         changed = self._inactive_since is not None
-        if (self._inactive_since is not None
-                and now >= self._inactive_since + timedelta(seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC)):
+        if self._inactive_since is not None and now >= self._inactive_since + _SESSION_IDLE_LIMIT:
             # A settled room is starting a new run, even if its HVAC mode stayed
             # Heat overnight. Never reuse that earlier run's expired deadline.
             self._heating_started_at = self._deadline = None
         self._inactive_since = None
         if self._heating_started_at is None:
             self._heating_started_at = now
-            self._deadline = self._heating_started_at + timedelta(
-                seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC,
-            )
+            self._deadline = self._heating_started_at + _REPORT_TIMEOUT
             changed = True
         if changed:
             self._publish()
@@ -215,7 +212,7 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
         if inactive:
             if self._inactive_since is None:
                 return
-            deadline = self._inactive_since + timedelta(seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC)
+            deadline = self._inactive_since + _SESSION_IDLE_LIMIT
         else:
             deadline = self._deadline
         generation = self._timer_generation
@@ -297,8 +294,9 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
             self._shutdown_failed = False
             self._tripped_at = dt_util.utcnow()
             self._cancel_deadline()
-            _LOGGER.warning("%s - disabling heating: %s has not reported a valid temperature for 20 minutes",
-                            self._vtherm, self._sensor_entity_id)
+            timeout_minutes = TEMPERATURE_WATCHDOG_TIMEOUT_SEC // 60
+            _LOGGER.warning("%s - disabling heating: %s has not reported a valid temperature for %d minutes",
+                            self._vtherm, self._sensor_entity_id, timeout_minutes)
             try:
                 await self._disable_room()
             finally:
@@ -308,7 +306,7 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
                     self.hass,
                     f"Heating for **{self._vtherm.name}** has been disabled because "
                     f"its temperature sensor (`{self._sensor_entity_id}`) has not "
-                    "reported a valid temperature for 20 minutes during heating.\n\n"
+                    f"reported a valid temperature for {timeout_minutes} minutes during heating.\n\n"
                     "Check the sensor and its connection. After a new valid reading "
                     "arrives, the room remains off until you or its schedule turn "
                     "heating on again. Other rooms keep their own heating settings."
@@ -370,6 +368,14 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
             # pause start. Discard only that untripped inactive session on upgrade;
             # active heating deadlines and latched faults must survive a reload.
             self._heating_started_at = self._deadline = None
+        if (not self._detected and self._heating_started_at is not None
+                and saved.get("timeout_seconds") != TEMPERATURE_WATCHDOG_TIMEOUT_SEC):
+            # Apply the new timeout to the original session, counting time
+            # already spent waiting for a report before the upgrade.
+            anchor = self._heating_started_at
+            if self._last_valid_report and self._last_valid_report > anchor:
+                anchor = self._last_valid_report
+            self._deadline = anchor + _REPORT_TIMEOUT
 
     def add_custom_attributes(self, extra_state_attributes):
         attributes = {

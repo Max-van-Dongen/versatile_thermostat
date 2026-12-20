@@ -1,6 +1,6 @@
 > **Custom coordinated-flow fork:** Install both forks and see the [setup and control logic](https://github.com/Max-van-Dongen/versatile_thermostat/blob/main/documentation/en/coordinated-boiler-flow.md). This adds opt-in boiler water-temperature control with matching SmartPI valve compensation. Existing installations keep their behavior until enabled.
 
-> **Room sensor safeguard fix in 10.6.6.post29:** Heating now gets a fresh 20-minute sensor-report grace period after at least 20 continuous minutes without heating, even when the thermostat stays in Heat mode overnight. Short cycle pauses retain the existing deadline. Each room still stops heating and raises a Home Assistant notification if its temperature sensor sends no valid report for 20 minutes during a heating session. See the [watchdog behavior and sensor reporting requirements](documentation/en/coordinated-boiler-flow.md#room-temperature-report-watchdog).
+> **Room sensor safeguard in 10.6.6.post30** - Each room now waits up to 35 minutes for a valid temperature report during heating. Each valid report restarts that timer. After 20 continuous minutes without heating, the next run gets a fresh 35 minutes. See the [watchdog behavior and sensor reporting requirements](documentation/en/coordinated-boiler-flow.md#room-temperature-report-watchdog).
 
 [![GitHub Release][releases-shield]][releases]
 [![GitHub Activity][commits-shield]][commits]

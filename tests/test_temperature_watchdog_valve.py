@@ -78,7 +78,7 @@ async def test_temperature_timeout_closes_direct_valve_and_blocks_forced_reopeni
     )
     entry = climate_valve_entry(**{
         CONF_PROP_FUNCTION: algorithm,
-        # Isolate the new twenty-minute watchdog from legacy safety settings.
+        # Keep the legacy safety delay longer than the watchdog timeout.
         CONF_SAFETY_DELAY_MIN: 60,
     })
     thermostat = await create_thermostat(
@@ -96,7 +96,7 @@ async def test_temperature_timeout_closes_direct_valve_and_blocks_forced_reopeni
         assert thermostat.device_actives == [OPENING]
 
         with patch("homeassistant.components.persistent_notification.async_create") as notify:
-            await _advance(hass, freezer, 1199)
+            await _advance(hass, freezer, 35 * 60 - 1)
             assert not thermostat.is_temperature_sensor_stale
             assert float(hass.states.get(OPENING).state) > 0
             await _advance(hass, freezer, 1)
