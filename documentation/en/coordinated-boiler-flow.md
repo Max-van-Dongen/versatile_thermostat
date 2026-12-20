@@ -96,13 +96,23 @@ works when coordinated boiler flow is disabled.
   while the fault was active is not replayed automatically on recovery.
 
 Brief idle intervals preserve the report deadline. An idle room is not stopped
-just because that deadline passes, but it cannot resume heating on the same
-stale sample. Switching the room Off ends its heating session. The deadline and
-fault are restored across a reload or restart; unloading cancels the listeners
-and timer. Other rooms keep their own requests and ordinary boiler coordination.
+just because that deadline passes; resuming the same session with an expired
+deadline stops it. Starting with **10.6.6.post29**, **20 continuous minutes without
+heating** end that session, even if the thermostat stays in Heat mode. The next
+heating action gets a full new 20-minute grace period. Repeated thermostat writes,
+sensor reports and changes between `idle` and `off` actions do not restart the
+inactivity clock. This prevents a morning start from inheriting an expired timer
+from an earlier run, while short duty-cycle pauses cannot evade the watchdog.
+
+Switching the room's mode Off also ends its heating session immediately. The
+deadline, inactivity start and fault are restored across a reload or restart;
+unloading cancels the listeners and timer. On upgrade from post28, an untripped
+saved inactive session without an inactivity timestamp is discarded. An active
+heating deadline or latched fault remains protected. Other rooms keep their own
+requests and ordinary boiler coordination.
 
 The thermostat's `temperature_watchdog` attributes expose the source sensor,
-timeout, heating start, last valid report, deadline, fault time and any shutdown
+timeout, heating start, inactivity start, last valid report, deadline, fault time and any shutdown
 failure. Its off reason
 is `hvac_off_temperature_sensor_timeout` while the fault is active.
 

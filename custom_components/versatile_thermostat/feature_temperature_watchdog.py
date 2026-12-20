@@ -29,7 +29,8 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
     """Use a separate report clock, independent of thermostat and device activity.
 
     A heating session gets twenty minutes for its first report. Each valid report
-    renews that deadline. Brief idle periods do not start a new grace period.
+    renews that deadline. Brief idle periods do not start a new grace period,
+    but twenty continuous minutes without heating end the old session.
     A timeout disables the room until its sensor reports again, and recovery
     leaves its requested mode OFF so stale demand cannot resume by itself.
     """
@@ -38,6 +39,7 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
         super().__init__(vtherm, hass)
         self._sensor_entity_id = None
         self._heating_started_at: datetime | None = None
+        self._inactive_since: datetime | None = None
         self._last_valid_report: datetime | None = None
         self._deadline: datetime | None = None
         self._tripped_at: datetime | None = None
@@ -159,20 +161,43 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
             return
         if str(self._vtherm.vtherm_hvac_mode) in ("off", "sleep", "cool", "fan_only", "dry"):
             if self._heating_started_at is not None:
-                self._heating_started_at = self._deadline = None
-                self._cancel_deadline()
-                self._publish()
+                self._end_session()
             return
+        now = dt_util.utcnow()
         if not self._heating():
-            self._cancel_deadline()
+            if self._heating_started_at is None:
+                self._cancel_deadline()
+                return
+            if self._inactive_since is None:
+                self._inactive_since = now
+                self._publish()
+            if now >= self._inactive_since + timedelta(seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC):
+                self._end_session()
+                return
+            self._arm_deadline()
             return
+        changed = self._inactive_since is not None
+        if (self._inactive_since is not None
+                and now >= self._inactive_since + timedelta(seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC)):
+            # A settled room is starting a new run, even if its HVAC mode stayed
+            # Heat overnight. Never reuse that earlier run's expired deadline.
+            self._heating_started_at = self._deadline = None
+        self._inactive_since = None
         if self._heating_started_at is None:
-            self._heating_started_at = dt_util.utcnow()
+            self._heating_started_at = now
             self._deadline = self._heating_started_at + timedelta(
                 seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC,
             )
+            changed = True
+        if changed:
             self._publish()
         self._arm_deadline()
+
+    @callback
+    def _end_session(self):
+        self._heating_started_at = self._inactive_since = self._deadline = None
+        self._cancel_deadline()
+        self._publish()
 
     @callback
     def _cancel_deadline(self):
@@ -184,18 +209,30 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
     @callback
     def _arm_deadline(self):
         self._cancel_deadline()
-        if not self._running or self._detected or self._deadline is None or not self._heating():
+        if not self._running or self._detected or self._deadline is None:
             return
+        inactive = not self._heating()
+        if inactive:
+            if self._inactive_since is None:
+                return
+            deadline = self._inactive_since + timedelta(seconds=TEMPERATURE_WATCHDOG_TIMEOUT_SEC)
+        else:
+            deadline = self._deadline
         generation = self._timer_generation
 
         async def expired(_now):
             if generation != self._timer_generation:
                 return
             self._cancel_timer = None
-            await self._trip(generation)
+            if inactive:
+                # Check the live action too: a new run and this expiry may be
+                # queued together. A long idle must grant the new run its grace.
+                self._track_heating()
+            else:
+                await self._trip(generation)
 
         self._cancel_timer = async_track_point_in_utc_time(
-            self.hass, expired, max(self._deadline, dt_util.utcnow()),
+            self.hass, expired, max(deadline, dt_util.utcnow()),
         )
 
     async def refresh_state(self):
@@ -302,7 +339,7 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
             self._vtherm.requested_state.set_hvac_mode(VThermHvacMode_OFF)
             self._vtherm.requested_state.force_changed()
             self._detected = False
-            self._heating_started_at = self._deadline = None
+            self._heating_started_at = self._inactive_since = self._deadline = None
             self._cancel_deadline()
             await self._vtherm.update_states(force=True)
             self._publish()
@@ -322,11 +359,17 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
             return
         self._detected = saved.get("tripped") is True
         self._shutdown_failed = saved.get("shutdown_failed") is True
-        for field in ("heating_started_at", "last_valid_report", "deadline", "tripped_at"):
+        for field in ("heating_started_at", "inactive_since", "last_valid_report", "deadline", "tripped_at"):
             value = saved.get(field)
             parsed = dt_util.parse_datetime(value) if isinstance(value, str) else None
             if parsed and parsed.tzinfo is not None:
                 setattr(self, f"_{field}", parsed)
+        if (not self._detected and "inactive_since" not in saved
+                and old_state.attributes.get("hvac_action") in (HVACAction.OFF, HVACAction.IDLE)):
+            # Older versions kept inactive sessions indefinitely and recorded no
+            # pause start. Discard only that untripped inactive session on upgrade;
+            # active heating deadlines and latched faults must survive a reload.
+            self._heating_started_at = self._deadline = None
 
     def add_custom_attributes(self, extra_state_attributes):
         attributes = {
@@ -335,7 +378,7 @@ class FeatureTemperatureWatchdog(BaseFeatureManager):
             "tripped": self._detected,
             "shutdown_failed": self._shutdown_failed,
         }
-        for field in ("heating_started_at", "last_valid_report", "deadline", "tripped_at"):
+        for field in ("heating_started_at", "inactive_since", "last_valid_report", "deadline", "tripped_at"):
             value = getattr(self, f"_{field}")
             attributes[field] = value.isoformat() if value else None
         extra_state_attributes[ATTR_TEMPERATURE_WATCHDOG] = attributes
