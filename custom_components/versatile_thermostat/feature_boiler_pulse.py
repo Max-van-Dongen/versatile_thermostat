@@ -440,6 +440,7 @@ class PulseRuntime:
         previous = self.capacity.decision
         base = self.decision
         load_inputs = []
+        preheat_limits = {}
         prior_helpers = previous.helpers if previous else set()
         for item in inputs:
             if (item.key in self._circulation_only or (self.wake.owns(item.key)
@@ -451,9 +452,14 @@ class PulseRuntime:
                 # Finishing an ordinary call cannot start a second heating
                 # episode as an auxiliary radiator just before a setback.
                 continue
+            if hint and hint.action == "preheat":
+                # The upcoming target still bounds an extended helper once
+                # the room reaches its cutoff and drops out of the offers.
+                preheat_limits[item.key] = hint.target
             load_inputs.append(item)
         cap = self.capacity.plan(self.observed_at, now_wall, zones, load_inputs,
                                  base, native, self.scheduler, self.boiler_on,
+                                 preheat_limits=preheat_limits,
                                  scheduled_targets={key: hint.target for key, hint in offers.items()},
                                  handoff_targets={key: hint.target for key, hint in self._preheat_callers.items()})
         selected = offers.keys() & cap.helpers

@@ -7,7 +7,7 @@ from homeassistant.const import UnitOfTemperature
 
 from .boiler_capacity import CapacityPlanner, CapacityRoom
 from .boiler_capacity_settings import (
-    DEFAULT_HELPER_ALLOWANCE, HELPER_ALLOWANCE, HELPER_ENABLED, RADIATOR_RATING,
+    DEFAULT_HELPER_ALLOWANCE, HELPER_ALLOWANCE, HELPER_ENABLED, HELPER_MAX_TEMP, RADIATOR_RATING,
 )
 from .boiler_flow import finite
 from .boiler_pulse import OPEN_TIMEOUT
@@ -81,7 +81,7 @@ class BoilerCapacityControl:
         self.decision = None
 
     def plan(self, now, now_wall, zones, inputs, pulse, native, scheduler, boiler_on,
-             scheduled_targets=None, handoff_targets=None):
+             scheduled_targets=None, handoff_targets=None, preheat_limits=None):
         controlled = {item.key: item for item in inputs}
         self.rooms = {}
         self.native = set(native)
@@ -95,12 +95,15 @@ class BoilerCapacityControl:
                     zone, now_wall, allow_scheduled_off=upcoming is not None):
                 continue
             config = getattr(zone, "entry_infos", None) or {}
-            allowance = None
+            allowance = helper_max_temp = None
             if item and not item.setback and config.get(HELPER_ENABLED) is True:
                 allowance = finite(config.get(HELPER_ALLOWANCE, DEFAULT_HELPER_ALLOWANCE))
+                helper_max_temp = finite(config.get(HELPER_MAX_TEMP))
             self.rooms[key] = CapacityRoom(
                 key=key, current=finite(zone.current_temperature), target=finite(zone.target_temperature),
                 rated_w=finite(config.get(RADIATOR_RATING)) or 0, helper_allowance=allowance,
+                helper_max_temp=helper_max_temp,
+                preheat_limit=(preheat_limits or {}).get(key),
                 residual_rise=(scheduler.expected_helper_rise(item)
                                if allowance is not None or upcoming is not None else 0),
                 scheduled_target=upcoming,

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from math import ceil, floor
 
+from .boiler_capacity_settings import HELPER_MAX_TEMP_LIMIT
 from .boiler_flow import finite
 from .boiler_pulse import OPEN_TIMEOUT, RETRY_DELAY
 
@@ -19,6 +20,8 @@ class CapacityRoom:
     residual_rise: float = 0
     scheduled_target: float | None = None
     handoff_target: float | None = None  # verified upcoming target for a running, fully open preheater
+    helper_max_temp: float | None = None
+    preheat_limit: float | None = None  # upcoming target, even after its preheat offer ends
 
     def watts(self, supply, exponent):
         """ΔT50 catalogue rating, assuming the design 10 °C supply/return spread."""
@@ -35,7 +38,15 @@ class CapacityRoom:
         allowance, target = finite(self.helper_allowance), finite(self.target)
         if allowance is None or allowance < 0 or target is None:
             return None
-        return target + allowance
+        # A low setpoint can leave a room above its normal helper band.
+        # The fixed limit extends that band without changing the thermostat target.
+        relative = target + allowance
+        fixed = finite(self.helper_max_temp)
+        if fixed is not None and 0 <= fixed <= HELPER_MAX_TEMP_LIMIT:
+            if (limit := finite(self.preheat_limit)) is not None:
+                fixed = min(fixed, limit)
+            return max(relative, fixed)
+        return relative
 
     @property
     def helper_cutoff(self):

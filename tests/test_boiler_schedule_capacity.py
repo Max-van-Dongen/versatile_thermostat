@@ -5,7 +5,7 @@ import time
 import pytest
 
 from custom_components.versatile_thermostat.boiler_capacity_settings import (
-    HELPER_ALLOWANCE, HELPER_ENABLED, RADIATOR_RATING,
+    HELPER_ALLOWANCE, HELPER_ENABLED, HELPER_MAX_TEMP, RADIATOR_RATING,
 )
 from custom_components.versatile_thermostat.boiler_flow import FlowSettings
 from custom_components.versatile_thermostat.boiler_pulse import PulseScheduler, PulseZone
@@ -63,10 +63,24 @@ def test_scheduled_room_competes_as_helper_and_is_checked_again_before_ignition(
     assert not idle.callers and not idle.helpers and not capacity.permits(zones)
 
 
+def test_fixed_limit_requires_an_enabled_helper_and_clears_independently(scheduled_rooms):
+    _, zones, plan = scheduled_rooms
+    _, kitchen, living = zones
+    kitchen.current_temperature = living.current_temperature = 19
+    living.entry_infos.update({HELPER_ENABLED: False, HELPER_MAX_TEMP: 20})
+    assert not plan(0).helpers
+    living.entry_infos[HELPER_ENABLED] = True
+    assert plan(10).helpers == {living.entity_id}
+    del living.entry_infos[HELPER_MAX_TEMP]
+    restored = plan(20)
+    assert not restored.helpers
+    assert restored.helper_ceiling_c[living.entity_id] == 18
+
+
 def test_setback_excludes_configured_and_scheduled_helpers(scheduled_rooms):
     capacity, zones, plan = scheduled_rooms
     office, kitchen, living = zones
-    living.entry_infos.update({HELPER_ENABLED: True, HELPER_ALLOWANCE: 1})
+    living.entry_infos.update({HELPER_ENABLED: True, HELPER_ALLOWANCE: 1, HELPER_MAX_TEMP: 20})
     living.current_temperature = 17.95
     assert plan(0, {living.entity_id: 19}).helpers == {living.entity_id}
     blocked = plan(10, {living.entity_id: 19}, setback={living.entity_id, kitchen.entity_id})
@@ -74,10 +88,11 @@ def test_setback_excludes_configured_and_scheduled_helpers(scheduled_rooms):
     assert not blocked.helper_ceiling_c and not capacity.permits(zones)
 
 
-def test_scheduled_ceiling_accounts_for_residual_heat_before_requesting_a_helper(scheduled_rooms):
+@pytest.mark.parametrize("settings", [{HELPER_ALLOWANCE: 3}, {HELPER_ALLOWANCE: 1, HELPER_MAX_TEMP: 20}])
+def test_scheduled_ceiling_accounts_for_residual_heat_before_requesting_a_helper(scheduled_rooms, settings):
     _, zones, plan = scheduled_rooms
     _, kitchen, living = zones
-    living.entry_infos.update({HELPER_ENABLED: True, HELPER_ALLOWANCE: 3})
+    living.entry_infos.update({HELPER_ENABLED: True, **settings})
     living.current_temperature = 17.95
     limited = plan(0, {living.entity_id: 18})
     assert limited.helper_ceiling_c[living.entity_id] == 18
@@ -94,6 +109,7 @@ def test_off_room_with_schedule_can_be_planned_but_cannot_supply_capacity_before
     office, kitchen, living = zones
     kitchen.current_temperature = 18
     living.hvac_mode = "off"
+    living.entry_infos.update({HELPER_ENABLED: True, HELPER_MAX_TEMP: 20})
     living.target_temperature = retained_target
     future = {living.entity_id: 19}
     assert not plan(0).helpers

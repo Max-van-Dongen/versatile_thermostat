@@ -124,7 +124,8 @@
                     "vswitch_off_command": "Optional turn off commands",
                     "radiator_capacity_dt50_w": "Radiator output at 75/65/20°C",
                     "boiler_capacity_helper_enabled": "Allow this room to help another room heat",
-                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target"
+                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target",
+                    "boiler_capacity_helper_max_temp_c": "Helper maximum for low setpoints"
                 },
                 "data_description": {
                     "underlying_entity_ids": "The device(s) to be controlled - 1 is required",
@@ -145,7 +146,8 @@
                     "on_command_text": "For underlying of type `select` or `climate` you have to customize the commands.",
                     "radiator_capacity_dt50_w": "Enter the rated thermal output in watts at 75°C supply, 65°C return and 20°C room temperature (ΔT50). If this thermostat opens several radiators together, enter their combined rating. Zero contributes no capacity.",
                     "boiler_capacity_helper_enabled": "The coordinator may open this radiator to help another calling room reach the minimum boiler output.",
-                    "boiler_capacity_helper_allowance_c": "While helping, use the room target plus this allowance as the upper temperature limit. This allowance is independent of the normal pulse comfort band."
+                    "boiler_capacity_helper_allowance_c": "Add this allowance to the room target to calculate the usual helper limit. It is independent of the normal pulse comfort band.",
+                    "boiler_capacity_helper_max_temp_c": "Leave blank to use only the target plus allowance. Otherwise, the higher of the two limits applies. With a 17°C target, a 1°C allowance and 20°C here, the room can help up to 20°C."
                 }
             },
             "tpi": {
@@ -327,7 +329,8 @@
                     "max_closing_degree": "Max closing degree",
                     "radiator_capacity_dt50_w": "Radiator output at 75/65/20°C",
                     "boiler_capacity_helper_enabled": "Allow this room to help another room heat",
-                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target"
+                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target",
+                    "boiler_capacity_helper_max_temp_c": "Helper maximum for low setpoints"
                 },
                 "data_description": {
                     "offset_calibration_entity_ids": "The list of the 'offset calibration' entities. Set it if your TRV has the entity for better regulation. There should be one per underlying climate entities",
@@ -340,7 +343,8 @@
                     "max_closing_degree": "Closing degree maximum value. The valve will never be closed above this value. Set it to 100 to fully close the valve",
                     "radiator_capacity_dt50_w": "Enter the rated thermal output in watts at 75°C supply, 65°C return and 20°C room temperature (ΔT50). If this thermostat opens several radiators together, enter their combined rating. Zero contributes no capacity.",
                     "boiler_capacity_helper_enabled": "The coordinator may open this radiator to help another calling room reach the minimum boiler output.",
-                    "boiler_capacity_helper_allowance_c": "While helping, use the room target plus this allowance as the upper temperature limit. This allowance is independent of the normal pulse comfort band."
+                    "boiler_capacity_helper_allowance_c": "Add this allowance to the room target to calculate the usual helper limit. It is independent of the normal pulse comfort band.",
+                    "boiler_capacity_helper_max_temp_c": "Leave blank to use only the target plus allowance. Otherwise, the higher of the two limits applies. With a 17°C target, a 1°C allowance and 20°C here, the room can help up to 20°C."
                 }
             },
             "auto_tpi_configuration": {
@@ -579,7 +583,8 @@
                     "vswitch_off_command": "Optional turn off commands",
                     "radiator_capacity_dt50_w": "Radiator output at 75/65/20°C",
                     "boiler_capacity_helper_enabled": "Allow this room to help another room heat",
-                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target"
+                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target",
+                    "boiler_capacity_helper_max_temp_c": "Helper maximum for low setpoints"
                 },
                 "data_description": {
                     "underlying_entity_ids": "The device(s) to be controlled - 1 is required",
@@ -600,7 +605,8 @@
                     "on_command_text": "For underlying of type `select` or `climate` you have to customize the commands.",
                     "radiator_capacity_dt50_w": "Enter the rated thermal output in watts at 75°C supply, 65°C return and 20°C room temperature (ΔT50). If this thermostat opens several radiators together, enter their combined rating. Zero contributes no capacity.",
                     "boiler_capacity_helper_enabled": "The coordinator may open this radiator to help another calling room reach the minimum boiler output.",
-                    "boiler_capacity_helper_allowance_c": "While helping, use the room target plus this allowance as the upper temperature limit. This allowance is independent of the normal pulse comfort band."
+                    "boiler_capacity_helper_allowance_c": "Add this allowance to the room target to calculate the usual helper limit. It is independent of the normal pulse comfort band.",
+                    "boiler_capacity_helper_max_temp_c": "Leave blank to use only the target plus allowance. Otherwise, the higher of the two limits applies. With a 17°C target, a 1°C allowance and 20°C here, the room can help up to 20°C."
                 }
             },
             "tpi": {
@@ -784,7 +790,8 @@
                     "max_closing_degree": "Max closing degree",
                     "radiator_capacity_dt50_w": "Radiator output at 75/65/20°C",
                     "boiler_capacity_helper_enabled": "Allow this room to help another room heat",
-                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target"
+                    "boiler_capacity_helper_allowance_c": "Maximum helper temperature above target",
+                    "boiler_capacity_helper_max_temp_c": "Helper maximum for low setpoints"
                 },
                 "data_description": {
                     "offset_calibration_entity_ids": "The list of the 'offset calibration' entities. Set it if your TRV has the entity for better regulation. There should be one per underlying climate entities",
@@ -797,7 +804,8 @@
                     "max_closing_degree": "Closing degree maximum value. The valve will never be closed above this value. Set it to 100 to fully close the valve",
                     "radiator_capacity_dt50_w": "Enter the rated thermal output in watts at 75°C supply, 65°C return and 20°C room temperature (ΔT50). If this thermostat opens several radiators together, enter their combined rating. Zero contributes no capacity.",
                     "boiler_capacity_helper_enabled": "The coordinator may open this radiator to help another calling room reach the minimum boiler output.",
-                    "boiler_capacity_helper_allowance_c": "While helping, use the room target plus this allowance as the upper temperature limit. This allowance is independent of the normal pulse comfort band."
+                    "boiler_capacity_helper_allowance_c": "Add this allowance to the room target to calculate the usual helper limit. It is independent of the normal pulse comfort band.",
+                    "boiler_capacity_helper_max_temp_c": "Leave blank to use only the target plus allowance. Otherwise, the higher of the two limits applies. With a 17°C target, a 1°C allowance and 20°C here, the room can help up to 20°C."
                 }
             },
             "sync_device_internal_temp": {

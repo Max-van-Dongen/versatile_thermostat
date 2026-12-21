@@ -3,9 +3,11 @@
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import voluptuous as vol
 
 from custom_components.versatile_thermostat.boiler_capacity_settings import (
-    HELPER_ALLOWANCE, HELPER_ENABLED, MINIMUM_CAPACITY, OVERRIDE_DEFICIT, OVERRIDE_WAIT, PUMP_OVERRUN, RADIATOR_RATING,
+    HELPER_ALLOWANCE, HELPER_ENABLED, HELPER_MAX_TEMP, MINIMUM_CAPACITY, OVERRIDE_DEFICIT,
+    OVERRIDE_WAIT, PUMP_OVERRUN, RADIATOR_RATING,
 )
 from custom_components.versatile_thermostat.boiler_flow import (
     FLOW_ENABLED,
@@ -59,13 +61,9 @@ async def test_radiator_configuration_only_for_participating_valves(hass, direct
         CONF_USED_BY_CENTRAL_BOILER: uses_boiler,
     })
     flow.hass = hass
-    with patch.object(flow, "generic_step", new_callable=AsyncMock) as form:
-        if direct:
-            await flow.async_step_type()
-        else:
-            await flow.async_step_valve_regulation()
-        schema = form.await_args.args[1]
-    fields = {RADIATOR_RATING, HELPER_ENABLED, HELPER_ALLOWANCE}
+    step = flow.async_step_type if direct else flow.async_step_valve_regulation
+    schema = (await step())["data_schema"]
+    fields = {RADIATOR_RATING, HELPER_ENABLED, HELPER_ALLOWANCE, HELPER_MAX_TEMP}
     if not uses_boiler:
         assert fields.isdisjoint(schema.schema)
         return
@@ -74,9 +72,22 @@ async def test_radiator_configuration_only_for_participating_valves(hass, direct
     })
     defaults = schema(valves)
     assert (defaults[RADIATOR_RATING], defaults[HELPER_ENABLED], defaults[HELPER_ALLOWANCE]) == (0, False, 1)
-    submitted = schema({**valves, RADIATOR_RATING: 3200, HELPER_ENABLED: True, HELPER_ALLOWANCE: 0.7})
+    assert HELPER_MAX_TEMP not in defaults
+    values = {**valves, RADIATOR_RATING: 3200, HELPER_ENABLED: True, HELPER_ALLOWANCE: 0.7}
+    submitted = schema({**values, HELPER_MAX_TEMP: "20.5"})
     flow.merge_user_input(schema, submitted)
     assert (flow._infos[RADIATOR_RATING], flow._infos[HELPER_ENABLED], flow._infos[HELPER_ALLOWANCE]) == (3200, True, 0.7)
+    assert flow._infos[HELPER_MAX_TEMP] == 20.5
+
+    reopened = (await step())["data_schema"]
+    field = next(key for key in reopened.schema if key == HELPER_MAX_TEMP)
+    assert field.description["suggested_value"] == 20.5
+    for invalid in (-0.1, 35.1):
+        with pytest.raises(vol.Invalid):
+            reopened({**values, HELPER_MAX_TEMP: invalid})
+    flow.merge_user_input(reopened, reopened(values))
+    assert HELPER_MAX_TEMP not in flow._infos
+    assert flow._infos[HELPER_ENABLED] and flow._infos[HELPER_ALLOWANCE] == 0.7
 
 
 @pytest.mark.parametrize("key", [PULSE_OVERSHOOT, PULSE_UNDERSHOOT])

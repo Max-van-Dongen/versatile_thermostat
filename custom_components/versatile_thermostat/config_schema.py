@@ -4,7 +4,8 @@ import voluptuous as vol
 
 from .boiler_capacity_settings import (
     DEFAULT_HELPER_ALLOWANCE, DEFAULT_OVERRIDE_DEFICIT, DEFAULT_OVERRIDE_WAIT, DEFAULT_PUMP_OVERRUN,
-    HELPER_ALLOWANCE, HELPER_ENABLED, MINIMUM_CAPACITY, OVERRIDE_DEFICIT, OVERRIDE_WAIT, PUMP_OVERRUN, RADIATOR_RATING,
+    HELPER_ALLOWANCE, HELPER_ENABLED, HELPER_MAX_TEMP, HELPER_MAX_TEMP_LIMIT, MINIMUM_CAPACITY,
+    OVERRIDE_DEFICIT, OVERRIDE_WAIT, PUMP_OVERRUN, RADIATOR_RATING,
 )
 from .boiler_flow import (
     FLOW_ENABLED, FLOW_ENTITY, FLOW_SENSOR, FLOW_MIN, FLOW_MAX, FLOW_REFERENCE,
@@ -56,6 +57,9 @@ _RADIATOR_CAPACITY_FIELDS = {
     vol.Optional(RADIATOR_RATING, default=0): _quantity("W"),
     vol.Optional(HELPER_ENABLED, default=False): cv.boolean,
     vol.Optional(HELPER_ALLOWANCE, default=DEFAULT_HELPER_ALLOWANCE): _quantity("°C", 0.1),
+    vol.Optional(HELPER_MAX_TEMP): selector.NumberSelector(selector.NumberSelectorConfig(
+        min=0, max=HELPER_MAX_TEMP_LIMIT, step=0.1, mode=selector.NumberSelectorMode.BOX, unit_of_measurement="°C",
+    )),
 }
 
 

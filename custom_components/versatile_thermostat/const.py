@@ -233,7 +233,7 @@ CONF_USE_LOCK_CENTRAL_CONFIG = "use_lock_central_config"
 CONF_USE_CENTRAL_MODE = "use_central_mode"
 
 from .boiler_flow import FLOW_KEYS
-from .boiler_capacity_settings import RADIATOR_RATING, HELPER_ENABLED, HELPER_ALLOWANCE
+from .boiler_capacity_settings import RADIATOR_RATING, HELPER_ENABLED, HELPER_ALLOWANCE, HELPER_MAX_TEMP
 
 CONF_CENTRAL_BOILER_ACTIVATION_SRV = "central_boiler_activation_service"
 CONF_CENTRAL_BOILER_DEACTIVATION_SRV = "central_boiler_deactivation_service"
@@ -437,6 +437,7 @@ ALL_CONF = (
         RADIATOR_RATING,
         HELPER_ENABLED,
         HELPER_ALLOWANCE,
+        HELPER_MAX_TEMP,
         CONF_WINDOW_ACTION,
         CONF_STEP_TEMPERATURE,
         CONF_MIN_OPENING_DEGREES,

@@ -10,7 +10,7 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.versatile_thermostat.base_thermostat import BaseThermostat
 from custom_components.versatile_thermostat.boiler_capacity_settings import (
-    HELPER_ALLOWANCE, HELPER_ENABLED, MINIMUM_CAPACITY, RADIATOR_RATING,
+    HELPER_ALLOWANCE, HELPER_ENABLED, HELPER_MAX_TEMP, MINIMUM_CAPACITY, RADIATOR_RATING,
 )
 
 from .test_boiler_capacity_pair import evaluate
@@ -207,6 +207,32 @@ async def test_running_override_accepts_undersized_preheat_and_respects_setback(
         assert capacity["override_room"] == office.entity_id
         assert capacity["helpers"] == ([kitchen.entity_id] if helping else [])
         assert capacity["planned_w"] < capacity["minimum_w"]
+
+
+@pytest.mark.parametrize("pulse_system", [{MINIMUM_CAPACITY: 6500}], indirect=True)
+async def test_low_setpoint_helper_cannot_extend_a_finished_scheduled_preheat(hass, scheduled_rooms, publish):
+    manager, office, kitchen, calls = scheduled_rooms
+    office.entry_infos[RADIATOR_RATING] = 2200
+    kitchen.entry_infos.update({HELPER_ENABLED: True, HELPER_ALLOWANCE: 1, HELPER_MAX_TEMP: 20})
+    kitchen.current_temperature = 18.5
+    with patch(MANAGER_MODULE + ".async_call_later", return_value=lambda: None) as timer:
+        await start_office(hass, manager, office, timer)
+        assert kitchen.valve_open_percent == 100
+        assert manager.boiler_flow.context_for(kitchen)["pulse_helper_limit"] == pytest.approx(19.9)
+        kitchen.boiler_pulse_valve_feedback = 1.0
+        publish(kitchen, 30, 19)
+        await evaluate(hass, manager)
+        assert manager.boiler_flow.context_for(kitchen)["pulse_helper_limit"] == pytest.approx(18.9)
+        calls.clear()
+        kitchen.current_temperature = 18.9
+        await evaluate(hass, manager)
+        assert kitchen.valve_open_percent == 0
+        assert values(calls, "number.kitchen_opening") == [0]
+        assert manager.is_on and 0 not in values(calls, "number.flow")
+        kitchen.boiler_pulse_valve_feedback = 0.0
+        await evaluate(hass, manager)
+        assert kitchen.valve_open_percent == 0
+        assert kitchen.target_temperature == 17
 
 
 @pytest.mark.parametrize("pulse_system", [

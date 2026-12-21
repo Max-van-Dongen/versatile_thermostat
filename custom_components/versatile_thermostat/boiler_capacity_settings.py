@@ -8,6 +8,8 @@ PUMP_OVERRUN = "boiler_pump_overrun_sec"
 RADIATOR_RATING = "radiator_capacity_dt50_w"
 HELPER_ENABLED = "boiler_capacity_helper_enabled"
 HELPER_ALLOWANCE = "boiler_capacity_helper_allowance_c"
+HELPER_MAX_TEMP = "boiler_capacity_helper_max_temp_c"
+HELPER_MAX_TEMP_LIMIT = 35
 
 DEFAULT_OVERRIDE_WAIT = 30
 DEFAULT_OVERRIDE_DEFICIT = 1.0

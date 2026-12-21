@@ -9,7 +9,7 @@ from homeassistant.const import UnitOfTemperature
 from homeassistant.util import dt as dt_util
 
 from custom_components.versatile_thermostat.boiler_capacity_settings import (
-    HELPER_ALLOWANCE, HELPER_ENABLED, MINIMUM_CAPACITY, OVERRIDE_DEFICIT,
+    HELPER_ALLOWANCE, HELPER_ENABLED, HELPER_MAX_TEMP, MINIMUM_CAPACITY, OVERRIDE_DEFICIT,
     OVERRIDE_WAIT, PUMP_OVERRUN, RADIATOR_RATING,
 )
 
@@ -88,10 +88,16 @@ async def test_office_and_smallest_sufficient_helper_must_confirm_capacity(hass,
         assert office.current_temperature < office.target_temperature
 
 
-async def test_selected_helper_can_heat_past_normal_smartpi_cut_then_coast_to_its_own_ceiling(hass, rooms):
-    manager, office, kitchen, living, calls = rooms
-    office.current_temperature = office.target_temperature
-    living.current_temperature = 17.4
+@pytest.mark.parametrize(("start", "maximum", "ceiling"), [(17.4, None, 18), (19, 20, 20)])
+async def test_selected_helper_can_heat_past_normal_smartpi_cut_then_coast_to_its_own_ceiling(
+    hass, rooms, start, maximum, ceiling,
+):
+    manager, bedroom, kitchen, living, calls = rooms
+    bedroom.entity_id = "climate.bedroom"
+    bedroom.current_temperature = bedroom.target_temperature
+    living.current_temperature = start
+    if maximum is not None:
+        living.entry_infos[HELPER_MAX_TEMP] = maximum
     living.prop_algorithm.guards._guard_cut_active = True
     scheduler = manager.boiler_flow.pulse.scheduler
     learned = scheduler.dump_learning()
@@ -101,19 +107,27 @@ async def test_selected_helper_can_heat_past_normal_smartpi_cut_then_coast_to_it
         await evaluate(hass, manager)
         assert living.valve_open_percent == 0
         assert not manager.is_on
-        office.current_temperature = 19.7
+        bedroom.current_temperature = 19.7
         await evaluate(hass, manager)
         assert living.valve_open_percent == 100
         assert kitchen.valve_open_percent == 0
+        status = manager.boiler_flow.pulse.diagnostics["capacity"]
+        assert status["callers"] == [bedroom.entity_id] and status["helpers"] == [living.entity_id]
+        assert status["helper_ceiling_c"][living.entity_id] == ceiling
+        assert status["helper_ceiling_c"][kitchen.entity_id] == 18
+        assert living.target_temperature == 17
+        assert manager.boiler_flow.context_for(living)["pulse_helper_limit"] == pytest.approx(ceiling - 0.3)
         assert living.prop_algorithm.boiler_heat_request(1)["demand"] == 0
         assert not timer.called and set(commands(calls)) <= {0}
-        office.boiler_pulse_valve_feedback = living.boiler_pulse_valve_feedback = 1.0
+        bedroom.boiler_pulse_valve_feedback = living.boiler_pulse_valve_feedback = 1.0
         manager._nb_active_device_number_entity.native_value = 2
         await evaluate(hass, manager)
         await timer.call_args.args[2](None)
         assert manager.is_on and commands(calls)[-1] == 75
-        # A learned 0.3 C residual brings the release point down from 18 to 17.7 C.
-        living.current_temperature = 17.71
+        # SmartPI must honor the learned cutoff even before the next central update.
+        living.current_temperature = ceiling - 0.3
+        await living.async_control_heating()
+        assert living.valve_open_percent == 0
         await evaluate(hass, manager)
         assert living.valve_open_percent == 0
         assert not manager.is_on and commands(calls)[-1] == 0

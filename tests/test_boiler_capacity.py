@@ -54,6 +54,25 @@ def test_separate_helper_ceiling_at_17_and_predicted_18_degree_peak():
         assert not reached.permits(initial.confirmed)
 
 
+def test_fixed_helper_limit_extends_low_targets_and_preserves_the_relative_allowance():
+    living = room("living", 5000, target=17, current=19, helper=1, rise=0.3)
+    assert living.helper_ceiling == 18 and not living.can_assist()
+    extended = replace(living, helper_max_temp=20)
+    assert extended.helper_ceiling == 20 and extended.can_assist()
+    assert extended.helper_cutoff == pytest.approx(19.7)
+    assert not extended.can_assist_at(19.7)
+    assert not extended.can_assist_at(20)
+    assert replace(extended, target=20.5).helper_ceiling == 21.5
+    assert replace(extended, preheat_limit=19).helper_ceiling == 19
+    assert replace(extended, preheat_limit=21).helper_ceiling == 20
+    assert replace(extended, helper_allowance=0).helper_ceiling == 20
+    assert replace(extended, helper_allowance=None).helper_ceiling is None
+    assert replace(extended, target=None).helper_ceiling is None
+    for invalid in (float("nan"), float("inf"), -1, 200):
+        assert replace(extended, helper_max_temp=invalid).helper_ceiling == 18
+        assert replace(extended, helper_max_temp=invalid, preheat_limit=19).helper_ceiling == 18
+
+
 def test_helper_cutoff_rechecks_latest_temperature_and_requires_a_valid_forecast():
     kitchen = room("kitchen", 3740, current=17.5, target=17, helper=1, rise=.3)
     assert kitchen.helper_cutoff == pytest.approx(17.7)

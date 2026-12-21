@@ -220,12 +220,26 @@ To run a 7 kW minimum-output boiler with full-open pulses:
    gets its own rating. An unrated radiator contributes zero estimated watts.
 4. Switch on **Allow this room to help another room heat** only in the rooms you
    want to recruit, such as the kitchen and living room. Give each its own
-   **Maximum helper temperature above target**. For a living room targeting 17°C,
-   an allowance of 1°C gives an 18°C helper ceiling. This setting is independent
-   of the normal pulse comfort band.
+   **Maximum helper temperature above target**. Starting with 10.6.6.post32,
+   you can also set **Helper maximum for low setpoints**. VTherm uses the higher of this
+   temperature and the room target plus the allowance. Leave the new field
+   blank to keep using only the target plus allowance. These settings are
+   independent of the normal pulse comfort band.
 5. Set the **Maximum wait for radiator capacity**, **Room temperature deficit
    for a capacity override**, and **Pump overrun after boiler shutdown**. Defaults are
    30 minutes, 1°C and 60 seconds respectively.
+
+For example, the living room is at 19°C with a target of 17°C and an allowance
+of 1°C. Its usual helper limit is 18°C, so it cannot help the bedroom. Set
+**Helper maximum for low setpoints** to 20°C to let it help. The living room
+keeps its 17°C target and cannot start the boiler on its own just to reach
+20°C. If SmartPI predicts another 0.3°C of warming after the valve closes,
+VTherm stops assistance at 19.7°C. An upcoming Chauffage preheat to 19°C
+limits this extra assistance to 19°C.
+
+If you later raise the target to 20.5°C, the 1°C allowance gives a helper
+limit of 21.5°C. You can check the effective **Helper temperature limit**
+by expanding the room in the boiler pulse diagnostics card.
 
 When the office calls, VTherm first counts the estimated output of the calling
 rooms. If more capacity is needed, it selects the fewest eligible helper rooms
