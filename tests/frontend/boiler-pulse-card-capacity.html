@@ -29,9 +29,10 @@
     check(room(kitchen).querySelector(".badge").textContent === "Opening to help", "Missing helper role");
     check(room(kitchen).querySelector(".facts").textContent.includes("Helper temperature limit18°C"), "Missing helper ceiling");
 
-    render({capacity: {...base, helpers: [], override_room: office, reason: "capacity_wait_override"},
+    render({capacity: {...base, helpers: [], callers: [office, bedroom], override_room: office, reason: "capacity_wait_override"},
       requested_valves: [office], reported_opening: {[office]: 1}});
     check(room(office).querySelector(".badge").textContent === "Single-room override", "Missing override room");
+    check(room(bedroom).querySelector(".badge").textContent === "Waiting for override to finish", "Unselected caller joined the override");
     check(root.querySelector(".capacity .decision").textContent.includes("after waiting"), "Missing override cause");
     check(root.querySelector(".capacity progress") === bar, "Capacity update replaced the original meter");
 
@@ -54,6 +55,24 @@
         requested_valves: [office, kitchen], reported_opening: {[office]: 1, [kitchen]: 1}});
       check(room(kitchen).querySelector(".badge").textContent === "Helping", "Full-open helper lost its role");
       check(bar.value === 5300 && bar.max === 7000, "Partial coverage shown as meeting the minimum");
+
+      const shared = {...partial, reason, callers: [office, kitchen, bedroom], helpers: [], helper_ceiling_c: {}};
+      const request = {reason, capacity: shared, requested_valves: [office, kitchen], phase: "recovery"};
+      render({...request, reported_opening: {[office]: 1, [kitchen]: 0.1}});
+      const sharedReason = "Shared override " + cause;
+      check(root.querySelector(".capacity .decision").textContent === sharedReason, "Missing shared override cause");
+      check(room(office).querySelector(".badge").textContent === "Shared override", "Incorrect shared override owner");
+      check(room(office).querySelector(".decision").textContent === sharedReason, "Owner lost its shared override reason");
+      check(room(kitchen).querySelector(".badge").textContent === "Opening", "Requested caller still waiting");
+      check(room(bedroom).querySelector(".badge").textContent === "Waiting for override to finish", "Unselected caller lost its wait");
+      check(!/single-room override/i.test(root.textContent), "Shared run described as solo");
+      const system = room("system").querySelector(".facts").textContent;
+      check(system.includes("Flow decision" + sharedReason) && system.includes("Pulse decision" + sharedReason), "Missing shared boiler explanation");
+      const open = {...request, capacity: {...shared, confirmed_w: 5300}, reported_opening: {[office]: 1, [kitchen]: 1}};
+      render(open);
+      check(room(kitchen).querySelector(".badge").textContent === "Full open", "Unknown burner reported as heating");
+      render({...open, burner: true});
+      check(room(kitchen).querySelector(".badge").textContent === "Heating", "Confirmed caller lost its heating status");
     }
 
     render({requested_valves: [], pump_overrun: {configured_sec: 60, active: true, remaining_sec: 24, held_valve: office}});

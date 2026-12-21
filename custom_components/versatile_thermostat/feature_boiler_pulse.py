@@ -472,7 +472,11 @@ class PulseRuntime:
         for key in cap.helpers:
             room = self.capacity.rooms[key]
             self._passive_helper_limits[key] = room.helper_cutoff
-        self.decision = replace(
+        self.decision = self._capacity_pulse(base, cap, ready)
+
+    def _capacity_pulse(self, base, cap, ready):
+        """Use the same valve permission for the heat request and its flow target."""
+        return replace(
             base, valves=cap.valves, call_for_heat=ready,
             flow_temperature=self.flow.settings.maximum if ready else 0,
             phase=("recovery" if base.recovery_zones & cap.valves else "heating") if ready else
@@ -598,9 +602,15 @@ class PulseRuntime:
             self._closing_parked_valve = parked_before
         self._check_parked_closure(zones, self.decision.valves)
         if self.scheduler.opening_timeouts:
+            override = self.capacity.decision.override_room if self.capacity else None
             for zone in zones:
                 key = zone.entity_id
                 if key in self.scheduler.opening_timeouts:
+                    # During an override keep the failed secondary valve at
+                    # zero for the scheduler's retry interval. Native PI could
+                    # otherwise reopen it partway and interrupt the owner.
+                    if override and previous and key in previous.callers and key != previous.override_room:
+                        continue
                     position = self.feedback.get(key)
                     if position is None and getattr(zone, "boiler_pulse_valves_report_closed", False):
                         position = 0.0
@@ -630,6 +640,12 @@ class PulseRuntime:
         self._sync_wakes(zones, now_wall)
         self._set_openings(zones, openings)
         permitted = self.demand_permitted(raw_demand)
+        if self.capacity and permitted and not self.decision.call_for_heat:
+            # Withdrawing a request for an already closed valve can satisfy
+            # the final closure check during this tick. Discard the earlier
+            # zero target before the flow controller clamps it to its minimum.
+            self.decision = self._capacity_pulse(self.decision, self.capacity.decision, True)
+            self.reason = self.decision.reason
         self._record_delivery(zones, permitted)
         return permitted
 

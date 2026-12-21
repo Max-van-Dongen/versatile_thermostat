@@ -72,7 +72,7 @@ def test_threshold_does_not_count_an_unrated_passive_room():
     assert not d.permits(d.confirmed)
 
 
-def test_only_real_continuous_wait_counts_and_timeout_selects_one_caller_plus_its_helper():
+def test_only_continuous_wait_authorizes_override_and_other_callers_still_join():
     planner = CapacityPlanner()
     rooms = [room("office", 1800), room("bedroom", 1800), room("living", 1000, helper=1)]
     all_open = {r.key for r in rooms}
@@ -85,9 +85,11 @@ def test_only_real_continuous_wait_counts_and_timeout_selects_one_caller_plus_it
     assert not waiting.permits(all_open)
     at_limit = plan(planner, 2000, rooms, callers=both, confirmed=all_open)
     assert at_limit.reason == "capacity_wait_override"
-    assert at_limit.valves == {"office", "living"} and at_limit.helpers == {"living"}
+    assert at_limit.override_room == "office"
+    assert at_limit.valves == all_open and at_limit.helpers == {"living"}
     assert not at_limit.permits({"bedroom", "living"}) and at_limit.permits({"office"})
-    assert plan(planner, 2001, rooms, callers=both, confirmed={"office"}, on=True).valves == {"office", "living"}
+    running = plan(planner, 2001, rooms, callers=both, confirmed=both, on=True)
+    assert running.valves == all_open and running.waiting_seconds == {"office": 0, "bedroom": 0}
     # When a second true caller provides the required wattage, normal operation resumes.
     rooms[1] = room("bedroom", 5200)
     enough = plan(planner, 2002, rooms, callers=both, confirmed=both, on=True)
@@ -271,11 +273,15 @@ def test_solo_can_transfer_to_a_new_genuine_call_without_restarting(stuck, first
         restore = plan(p, 200, rooms, callers=both, confirmed=office, on=True)
         assert restore.valves == office and restore.override_room == "office"
         assert restore.permits(office)
-        # A pending unsatisfied caller still does not justify repeatedly
-        # stopping the boiler for a group that already failed to open.
-        for now in range(220, 620, 15):
+        # A failed caller backs off for five minutes. Its next opening
+        # attempt must leave the running office's permission intact.
+        for now in (220, 499):
             held = plan(p, now, rooms, callers=both, confirmed=office, on=True)
             assert held.valves == office and held.permits(office)
+        retry = plan(p, 500, rooms, callers=both, confirmed=office, on=True)
+        assert retry.valves == both and retry.permits(office)
+        assert not retry.permits({"living"})
+        assert plan(p, 510, rooms, callers=both, confirmed=both, on=True).reason == "capacity_ready"
 
 
 @pytest.mark.parametrize("original", ["office", "kitchen"])
@@ -297,6 +303,31 @@ def test_wait_override_survives_partial_helper_becoming_a_caller_first(original)
     normal = plan(p, 1810, rooms, callers=group, confirmed=group, on=True, minimum_w=6500)
     assert normal.reason == "capacity_ready" and normal.diagnostics["confirmed_w"] == 9394
     assert normal.override_room is None and not normal.permits(pair)
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_failed_helpers_can_request_heat_independently_on_successive_updates(running):
+    p = CapacityPlanner()
+    rooms = [room("office", 1800, target=22), room("kitchen", 3900, helper=1),
+             room("living", 3900, helper=1)]
+    office = {"office"}
+    pair = office | {"kitchen"}
+    group = pair | {"living"}
+    assert plan(p, 0, rooms, confirmed=office).valves == group
+    assert plan(p, 180, rooms, confirmed=office).valves == office
+    # One new caller joins even before the full group is available.
+    first = plan(p, 181, rooms, callers=pair, confirmed=office, on=running)
+    assert first.valves == pair and first.override_room == "office"
+    assert not first.helpers and first.permits(office) and not first.permits({"kitchen"})
+    second = plan(p, 182, rooms, callers=group, confirmed=pair, on=running)
+    assert second.valves == group and not second.helpers
+    assert second.permits(pair) is running
+    assert second.diagnostics["confirmed_w"] == 5700
+    # Only the two remaining calls count after switching off the office.
+    remaining = {"kitchen", "living"}
+    ready = plan(p, 185, rooms, callers=remaining, confirmed=group, on=running)
+    assert ready.valves == remaining and ready.reason == "capacity_ready"
+    assert ready.diagnostics["confirmed_w"] == 7800 and ready.permits(remaining)
 
 
 def test_cancelled_group_can_return_but_cannot_bypass_a_real_shutdown():

@@ -266,6 +266,7 @@ class CapacityPlanner:
         if callers.isdisjoint(self._waiting_since):
             self._group_opening = None
             self._opening_since.clear()
+        new_callers = callers.difference(self._waiting_since)
         self._waiting_since = {key: self._waiting_since.get(key, now) for key in callers}
         if previous and boiler_on and previous.permits(confirmed):
             for key in callers & previous.valves & confirmed:
@@ -284,19 +285,21 @@ class CapacityPlanner:
                     self._waiting_since[room.key] = now
         elapsed = {key: int(now - start) for key, start in self._waiting_since.items()}
 
-        # A stuck helper must give another room a chance, even when it would
-        # have been the ideal-sized radiator on paper.
+        # A failed optional opening does not veto a new thermostat request.
+        # Keep the original deadline if the valve is still travelling.
+        if self._solo and new_callers:
+            self._solo.known_groups = {group for group in self._solo.known_groups
+                                       if group.isdisjoint(new_callers)}
         self._retry_after = {key: after for key, after in self._retry_after.items()
-                             if key in rooms and now < after and key not in confirmed and callers}
-        overdue_valves = {key for key, started in self._opening_since.items()
-                          if key not in confirmed and now - started >= OPEN_TIMEOUT}
-        for key in overdue_valves:
-            if key not in callers:
+                             if key in rooms and now < after and key not in confirmed
+                             and key not in new_callers and callers}
+        for key, started in self._opening_since.items():
+            if key not in confirmed and key not in new_callers and now - started >= OPEN_TIMEOUT:
                 self._retry_after[key] = now + RETRY_DELAY
         candidates = tuple(sorted((key, watts[key]) for key, room in rooms.items()
                                   if key not in callers and key not in self._retry_after
                                   and watts[key] and room.can_assist()))
-        expected_callers = callers - overdue_valves
+        expected_callers = callers.difference(self._retry_after)
         required = minimum_w - sum(watts[key] for key in expected_callers)
         helpers = _choose_helpers(required, candidates) if callers else frozenset()
         # Keep an adequate, equally small group while its valves move or heat.
@@ -330,9 +333,10 @@ class CapacityPlanner:
         offer = selected if enough_planned else None
         if enough_open or (self._solo and self._solo.room not in callers):
             self._solo = None
-        if self._solo and offer and not self._solo.known_groups and not (self._solo.heated or boiler_on):
-            # Capacity appeared before the first solo ignition, for example
-            # during the boiler start delay. No group has had its turn yet.
+        if (self._solo and offer and (new_callers or not self._solo.known_groups)
+                and not (self._solo.heated or boiler_on)):
+            # Give a viable group a chance before ignition, including rooms
+            # that previously failed to open as optional helpers.
             self._solo = None
         if offer and not enough_open and not self._solo and self._group_opening is None:
             self._group_opening = _GroupOpening(now + OPEN_TIMEOUT, set())
@@ -367,19 +371,20 @@ class CapacityPlanner:
                     # known. Its presence alone must not interrupt the rescue.
                     known.add(offer)
                 self._solo = _SoloOverride(override, reason, known, handoff_target=rooms[override].handoff_target)
-        if override and opening_group:
+        if override:
+            # The override identifies who can authorize undersized heat.
+            # Other callers still need their own valves open, even when their
+            # combined output cannot yet cover the minimum.
+            requested = expected_callers | {override}
+            if not opening_group:
+                gap = minimum_w - sum(watts[key] for key in requested)
+                helpers = _partial_helpers(gap, candidates, confirmed,
+                                           previous.helpers if previous else frozenset())
             # Do not shed a proven partial helper to make room for a valve
             # that may never open. Re-select the smallest group on confirmation.
-            helpers |= previous.helpers & confirmed & dict(candidates).keys()
-            selected = callers | helpers
-        elif override:
-            helpers = _partial_helpers(minimum_w - watts[override], candidates, confirmed,
-                                       previous.helpers if previous else frozenset())
-            selected = helpers.union([override])
             if continuing:
-                # A helper can become a caller before the other targets
-                # update. Keep its existing flow path through that change.
-                selected |= previous.valves & callers & confirmed
+                helpers |= previous.helpers & confirmed & dict(candidates).keys()
+            selected = requested | helpers
         if self._solo or not offer or (enough_open and boiler_on):
             self._group_opening = None
         elif self._group_opening:

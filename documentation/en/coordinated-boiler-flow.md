@@ -267,6 +267,24 @@ takes over without a new start delay. If an extra valve fails to open within
 three minutes, the existing override can continue while it remains valid.
 If the boiler is already off, the usual startup checks still apply.
 
+From **10.6.6.post31**, a room that calls for heat can join an override
+even if its valve previously failed to open as a helper. Each calling room
+gets a full-open request as it becomes eligible. The card shows **Shared
+override** when multiple callers share a run without optional helpers.
+Only the room that qualified for the override can authorize heating below
+the minimum. If a full group becomes available before ignition, VTherm
+waits for its valves to open within the usual travel window.
+If another caller's valve times out during the override, VTherm requests
+closure and waits five minutes before retrying the same call. The original
+room can keep heating if the failed valve confirms closed.
+
+For example, the kitchen and living room can open while the office heats.
+With a 6,500 W minimum, the boiler can keep running when you switch the
+office off if both remaining rooms still call for heat and their fully open
+radiators provide at least 6,500 W together. If the remaining rooms fall
+short and none qualifies for its own override, heating stops until a valid
+run is possible.
+
 Each helper closes at its predicted cutoff or when the confirmed group no
 longer needs it. The original caller can continue heating while its partial
 helper closes, including during the switch to normal control. If the helper

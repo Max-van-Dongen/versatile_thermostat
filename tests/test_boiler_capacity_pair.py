@@ -150,7 +150,7 @@ async def test_unsatisfied_capacity_can_heat_one_room_after_override(hass, rooms
         assert commands(calls)[-1] == 75 and manager.is_on
 
 
-async def test_override_waits_for_other_callers_to_close_and_full_selected_readback(hass, rooms):
+async def test_override_shares_with_callers_but_requires_unrelated_closure_and_full_owner_readback(hass, rooms):
     manager, office, kitchen, living, calls = rooms
     living.current_temperature = 18
     kitchen.current_temperature = 16.7
@@ -162,11 +162,13 @@ async def test_override_waits_for_other_callers_to_close_and_full_selected_readb
         await evaluate(hass, manager)
         timer.assert_not_called()
         office.current_temperature = 18.9
+        living.boiler_pulse_valve_feedback = 0.2
         await evaluate(hass, manager)
-        assert office.valve_open_percent == 100 and kitchen.valve_open_percent == 0
+        assert office.valve_open_percent == kitchen.valve_open_percent == 100
+        assert living.valve_open_percent == 0
         await manager._keep_alive_boiler(None)
         timer.assert_not_called()
-        kitchen.boiler_pulse_valve_feedback = 0.0
+        living.boiler_pulse_valve_feedback = 0.0
         office.boiler_pulse_valve_feedback = 0.03
         await evaluate(hass, manager)
         timer.assert_not_called()
