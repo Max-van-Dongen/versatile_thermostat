@@ -57,6 +57,7 @@ from homeassistant.const import (
 from .const import *  # pylint: disable=wildcard-import, unused-wildcard-import
 from .commons import write_event_log
 from .commons_type import ConfigData
+from .chauffage_schedule import schedule_hint
 
 from .config_schema import *  # pylint: disable=wildcard-import, unused-wildcard-import
 
@@ -1839,6 +1840,13 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
     def _on_external_command_received(self):
         """Hook called for a valid command received through a public climate method."""
         self.clear_chauffage_wake()
+
+    def has_scheduled_setback(self, now_wall: float) -> bool:
+        """Let an algorithm check the live heating schedule before starting calibration."""
+        if self.hvac_mode != HVACMode.HEAT or not self.entity_id:
+            return False
+        hint = schedule_hint(self.hass, self, now_wall)
+        return hint is not None and hint.action == "setback"
 
     def clear_chauffage_wake(self):
         """Publish the return of climate mode ownership, even for a same-value write."""

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Boiler pulse card calibration diagnostics</title>
+<p id="result">Running</p>
+<vtherm-boiler-pulse-card style="max-width: 350px"></vtherm-boiler-pulse-card>
+<script src="../../custom_components/versatile_thermostat/www/boiler-pulse-card.js"></script>
+<script>
+  function check(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  function testCalibration() {
+    const card = document.querySelector("vtherm-boiler-pulse-card");
+    const boiler = "binary_sensor.boiler", room = "climate.living_room", sensor = "sensor.living_room_smartpi";
+    card.setConfig({entity: boiler});
+    const climate = {state: "heat", attributes: {
+      current_temperature: 22, temperature: 17, valve_open_percent: 0,
+      specific_states: {regulation_diagnostics: sensor},
+    }};
+    const native = {native_zones: {[room]: "reference_required"}, requested_valves: []};
+    const stable = {room_decisions: {[room]: {reason: "cutoff_reached"}}, requested_valves: []};
+    function render(calibration, pulse = native, triggered_params = [], state = "calibration") {
+      card.hass = {states: {[room]: climate,
+        [sensor]: {state, attributes: {live: {calibration, autocalib: {triggered_params}}}},
+        [boiler]: {state: "off", attributes: {central_boiler_manager: {is_on: false, dynamic_flow: {pulse}}}},
+      }};
+    }
+    const final = {state: "CoolDownFinal", target_temp: 20.5, remaining_delta_c: 1.5, elapsed_minutes: 28};
+    render(final, native, ["a", "deadtime_cool"]);
+    const details = card.shadowRoot.querySelector('details[data-key="climate.living_room"]');
+    const status = () => details.querySelector(".badge").textContent;
+    const why = () => details.querySelector(".decision").textContent;
+    const info = () => details.querySelector(".facts").textContent;
+    check(status() === "Calibration - Final cooldown", "Expected final cooldown");
+    check(details.querySelector(".room-line").textContent.includes("17°C target"), "Lost the nighttime setpoint");
+    check(why().includes("Cooling to 20.5°C") && why().includes("1.5°C drop remaining") &&
+      why().includes("28 min elapsed"), "Missing progress or incorrectly used the nighttime target");
+    check(info().includes("Automatic - heating response, cooling delay"), "Missing automatic trigger");
+    check(info().includes("Paused for calibration") && !info().includes("Pulse cutoff") &&
+      !details.querySelector(".meters"), "Unused pulse data looks unavailable");
+    details.open = true;
+    render(final, {...native, reported_opening: {[room]: 0.4}});
+    check(details.querySelector(".meters").textContent.includes("Reported valve40%"), "Lost a valid valve report");
+    render({state: "HeatUp", target_temp: 21, remaining_delta_c: 0, elapsed_minutes: 0}, native, ["manual_request"]);
+    check(status() === "Calibration - Warmup" && why().includes("0°C rise remaining") &&
+      why().includes("0 min elapsed") && info().includes("Manual request"), "Missing warmup or zero readings");
+    check(details.open, "Phase change collapsed the details");
+    render({state: "CoolDown"});
+    check(status() === "Calibration - Initial cooldown" && why() === "Waiting for the room to cool",
+      "Legacy sensor must not invent a threshold");
+    render(final, {...native, blocking_zone: room, reason: "room_measurement_stale"});
+    check(status() === "Blocking" && why().includes("stale"), "Calibration hid a safety warning");
+    check(info().includes("Final cooldown") && info().includes("28 min elapsed"), "Missing background calibration details");
+    render(final, native, [], "unavailable");
+    check(status() === "Native control" && !why().includes("Cooling"), "Unavailable diagnostics shown as active");
+    render({state: "Idle"});
+    check(status() === "Native control" && why().includes("reference water"), "Native fallback lost");
+    render(final, stable);
+    check(status() === "Coasting", "Stale diagnostics overrode the pulse scheduler");
+    render({state: "Idle", wait_reason: "other_room"}, stable, [], "stable");
+    check(status() === "Coasting" && info().includes("another room"), "Missing queued calibration");
+    render({state: "Idle", wait_reason: "scheduled_setback"}, stable, [], "stable");
+    check(status() === "Coasting" && info().includes("upcoming setback"), "Missing deferred calibration");
+    render({state: "Idle", wait_reason: "above_target"}, stable, [], "stable");
+    check(status() === "Coasting" && info().includes("closer to its target"), "Missing wait after a setback");
+    render({state: "Idle"}, stable, [], "stable");
+    check(!info().includes("calibration"), "Stale calibration details remained");
+  }
+  const result = document.getElementById("result");
+  try {
+    testCalibration();
+    result.textContent = "PASS";
+  } catch (error) {
+    result.textContent = "FAIL: " + error.message;
+    console.error(error);
+  }
+</script>
+</html>

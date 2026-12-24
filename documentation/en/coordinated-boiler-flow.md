@@ -516,6 +516,41 @@ at reduced flow. A reference-temperature restart must establish a fresh settling
 period once the measured or estimated water is near reference; idle time does not
 count toward heating-model settling.
 
+## Room calibration
+
+Use VTherm 10.6.6.post33 with SmartPI 0.6.6.post8 or later. No new settings
+are required. SmartPI checks for stalled learning as before. When a room is due
+for automatic calibration, it checks the following conditions as it starts.
+
+- Another SmartPI room in the same Home Assistant instance is calibrating or
+  has a pending manual request. The new automatic run waits its turn.
+- Chauffage reports a lower target or the end of heating within 30 minutes.
+  The room waits for the schedule change. With no reliable schedule or with a
+  manual override, SmartPI skips this check.
+- The room is already at least 0.5°C above its heating target. It waits until
+  it cools closer to the target, so a nighttime setback cannot tie up the
+  controller for hours of initial cooldown.
+
+Waiting rooms remain eligible for ordinary heating and helper duty under the
+existing rules. Waiting consumes no retry. SmartPI rechecks a deferred run on
+eligible control passes at least 60 seconds apart. The usual flow, learning and
+safety restrictions still apply. A manual calibration bypasses these new
+automatic start checks.
+
+Each calibration remembers the room's setpoint when it starts. During final
+cooldown, heating stays at zero. If the schedule drops from 20.5°C to 17°C
+while the room is at 22°C, calibration finishes at 20.5°C after a 1.5°C drop.
+The thermostat keeps the 17°C setting. A change during warmup or initial
+cooldown cancels the run and releases control. Switching the room off cancels
+the run too. An older saved run with no recorded starting target is cancelled
+on upgrade. Learned model data is retained.
+
+The boiler pulse card shows the phase, threshold, remaining rise or drop and
+elapsed time. Expand the room to see what triggered calibration or why its last
+automatic start was deferred. During calibration the room uses native control.
+The reference water temperature applies when it calls for heat. A room cooling
+with zero demand does not by itself request a boiler start.
+
 ## Boiler pulse diagnostics card
 
 VTherm 10.6.6.post10 includes a read-only dashboard card. After updating the

@@ -36,7 +36,7 @@ const REASONS = {
   room_comfort: "Rooms are within their bands",
   room_measurement_stale: "Room temperature report is stale",
   room_measurement_unavailable: "Room temperature unavailable",
-  reference_required: "Controller requires reference water temperature",
+  reference_required: "Heat calls use the configured reference water temperature",
   normal_control_required: "Room requires its ordinary controller",
   flow_entity_unavailable: "Boiler setpoint entity unavailable",
   flow_sensor_unavailable: "Boiler water sensor unavailable",
@@ -161,7 +161,29 @@ function meter(label, value, tone) {
     node("strong", "", unit(val, "%"))), track);
 }
 
-function roomStatus(id, pulse, climate) {
+function calibrationInfo(live) {
+  const { state, target_temp, remaining_delta_c, elapsed_minutes } = asObject(live.calibration);
+  const stages = { CoolDown: "Initial cooldown", HeatUp: "Warmup", CoolDownFinal: "Final cooldown" };
+  if (!has(stages, state)) return null;
+  const warming = state === "HeatUp";
+  // An older SmartPI sensor only supplies the stage. Its live thermostat target
+  // may differ from the calibration threshold, particularly after a setback.
+  const progress = [number(target_temp) === null
+    ? (warming ? "Waiting for the room to warm up" : "Waiting for the room to cool")
+    : (warming ? "Warming to " : "Cooling to ") + unit(target_temp, "°C", 2)];
+  if (number(remaining_delta_c) !== null) {
+    progress.push(unit(remaining_delta_c, "°C", 2) + (warming ? " rise remaining" : " drop remaining"));
+  }
+  if (number(elapsed_minutes) !== null) progress.push(unit(elapsed_minutes, " min elapsed", 0));
+  const causes = { a: "heating response", b: "heat loss", deadtime_heat: "heating delay", deadtime_cool: "cooling delay" };
+  const params = array(live.autocalib?.triggered_params);
+  const reasons = params.filter(p => has(causes, p)).map(p => causes[p]);
+  const trigger = params.includes("manual_request") ? "Manual request" :
+    reasons.length ? "Automatic - " + reasons.join(", ") : null;
+  return { label: "Calibration - " + stages[state], progress: progress.join(" · "), trigger };
+}
+
+function roomStatus(id, pulse, climate, calibration) {
   if (!validState(climate)) return ["Unavailable", "dim"];
   if (pulse.blocking_zone === id) return ["Blocking", "warn"];
   if (pulse.pump_overrun?.held_valve === id) return ["Pump flow path", "cool"];
@@ -186,6 +208,7 @@ function roomStatus(id, pulse, climate) {
     }
     if (capacity.reason === "waiting_for_capacity") return ["Waiting for capacity", "warn"];
   }
+  if (calibration) return [calibration.label, "warn"];
   if (has(pulse.native_zones, id)) return ["Native control", "cool"];
   if (array(pulse.requested_valves).includes(id)) {
     return pulse.reported_opening?.[id] === 1 ? ["Full open", "hot"] : ["Opening", "hot"];
@@ -446,7 +469,13 @@ class BoilerPulseCard extends HTMLElement {
     const smart = asObject(live.power?.boiler_flow), model = asObject(live.model), twin = asObject(live.analysis?.twin);
     const decision = asObject(pulse.room_decisions?.[id]);
     const schedule = asObject(pulse.schedule?.[id]);
-    const [label, tone] = roomStatus(id, pulse, climate);
+    const calibration = climate?.state === "heat" && pulse.native_zones?.[id] === "reference_required"
+      ? calibrationInfo(live) : null;
+    const wait = live.calibration?.wait_reason;
+    const deferred = wait === "other_room" ? "Calibration was active or pending in another room" :
+      wait === "scheduled_setback" ? "An upcoming setback was scheduled" :
+      wait === "above_target" ? "The room needed to cool closer to its target" : null;
+    const [label, tone] = roomStatus(id, pulse, climate, calibration);
     const name = room.name || climate?.attributes.friendly_name || relativeName(id);
     const header = group("div", "room", group("div", "room-top", node("span", "room-name", name),
       node("span", "badge " + tone, label)));
@@ -470,7 +499,9 @@ class BoilerPulseCard extends HTMLElement {
     const why = pulse.excluded_zones?.[id] || (pulse.blocking_zone === id ? pulse.reason : null) ||
       (schedule.decision === "preheat_unavailable" && pulse.native_zones?.[id]) ||
       (capacity.override_room === id && capacityRole) || schedule.decision || capacityRole || pulse.native_zones?.[id] || decision.reason;
-    if (why) {
+    if (why === "reference_required" && calibration) {
+      header.append(node("p", "decision", calibration.progress));
+    } else if (why) {
       const limit = number(pulse.room_temperature_timeout_sec);
       const reason = why === "room_measurement_stale" && limit !== null
         ? "Room temperature report is older than " + unit(limit / 3600, " h")
@@ -482,10 +513,18 @@ class BoilerPulseCard extends HTMLElement {
     const c = v => storeUnit === "°F" && v !== null ? (v - 32) * 5 / 9 : v;
     const roomBand = band(decision, c(temp), c(target));
     if (roomBand) body.append(roomBand);
-    body.append(group("div", "meters", meter("SmartPI demand", rawDemand, "neutral"),
-      meter("Pulse request", request, "heat"), meter("Reported valve", readback, "water")));
+    const paused = calibration && request === null && readback === null;
+    if (!paused) {
+      body.append(group("div", "meters", meter("SmartPI demand", rawDemand, "neutral"),
+        meter("Pulse request", request, "heat"), meter("Reported valve", readback, "water")));
+    }
     body.append(facts([
       ["Thermostat valve command", unit(a.valve_open_percent, "%")],
+      ...(paused ? [["Pulse scheduling", "Paused for calibration"]] : []),
+      ...(calibration && label !== calibration.label ? [["SmartPI", calibration.label]] : []),
+      ...(calibration && why !== "reference_required" ? [["Calibration progress", calibration.progress]] : []),
+      ...(calibration?.trigger ? [["Calibration trigger", calibration.trigger]] : []),
+      ...(!calibration && deferred ? [["Last automatic calibration delay", deferred]] : []),
       ...(schedule.action ? [
         ["Next Chauffage change", timeOf(number(schedule.starts_at) * 1000)],
         ["Scheduled target", schedule.target == null ? readable(schedule.mode) : localTemp(schedule.target)],
@@ -493,10 +532,13 @@ class BoilerPulseCard extends HTMLElement {
       ...(has(capacity.estimated_w, id) ? [["Estimated full-open output", unit(capacity.estimated_w[id], " W", 0)]] : []),
       ...(has(capacity.helper_ceiling_c, id) ? [["Helper temperature limit", localTemp(capacity.helper_ceiling_c[id])]] : []),
       ...(has(capacity.waiting_seconds, id) ? [["Time waiting for capacity", minutes(capacity.waiting_seconds[id])]] : []),
-      ["Pulse cutoff", localTemp(decision.cutoff_temperature)],
-      ["Scheduler trend", unit(decision.slope_per_hour, " °C/h", 2)],
+      ...(!paused ? [
+        ["Pulse cutoff", localTemp(decision.cutoff_temperature)],
+        ["Scheduler trend", unit(decision.slope_per_hour, " °C/h", 2)],
+      ] : []),
       ["Temperature reported", timeOf(a.specific_states?.last_temperature_datetime)],
-      ["Heat balance at full output", unit(pulse.heat_balance_minutes?.[id], " min")],
+      ...(!paused || has(pulse.heat_balance_minutes, id)
+        ? [["Heat balance at full output", unit(pulse.heat_balance_minutes?.[id], " min")]] : []),
       ["Recovery requested", Array.isArray(pulse.recovery_zones) ? flag(pulse.recovery_zones.includes(id)) : UNAVAILABLE],
     ]));
     if (Object.keys(live).length) {

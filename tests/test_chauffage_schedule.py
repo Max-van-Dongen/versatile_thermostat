@@ -9,6 +9,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.versatile_thermostat.base_thermostat import BaseThermostat
 from custom_components.versatile_thermostat.chauffage_schedule import (
     schedule_entity_ids, schedule_hint, scheduled_off,
 )
@@ -84,6 +85,32 @@ async def test_temperature_and_mode_setbacks(hass, zone):
     assert schedule_hint(hass, zone, START - 5).target == 20
     project(hass, upcoming, hvac_mode="heat_cool", target_temp_low=24, target_temp_high=20)
     assert schedule_hint(hass, zone, START - 5) is None
+
+
+@pytest.mark.parametrize("mode, target", [("heat", 15), ("off", None)])
+async def test_calibration_setback_uses_live_heating_schedule(hass, zone, mode, target):
+    """The algorithm hook sees the same setback as the planner, without a boiler tick."""
+    zone.hass = hass
+    check = BaseThermostat.has_scheduled_setback
+    assert not check(zone, START - 10)
+    provider = entry(hass)
+    upcoming = live_schedule(hass, provider, zone)
+    project(hass, upcoming, hvac_mode=mode, temperature=target)
+    assert not check(zone, START - 1801)
+    assert check(zone, START - 1800)
+    assert check(zone, START - 1)
+    assert not check(zone, START)
+
+    zone.hvac_mode = "cool"
+    assert not check(zone, START - 1)
+    zone.hvac_mode = "heat"
+    override = register(hass, provider, zone, "override")
+    hass.states.async_set(override, "on")
+    assert not check(zone, START - 1)
+    hass.states.async_set(override, "off")
+    assert check(zone, START - 1)
+    project(hass, upcoming, hvac_mode="heat", temperature=20)
+    assert not check(zone, START - 1)
 
 
 async def test_invalid_or_unusable_targets(hass, zone):

@@ -1,5 +1,7 @@
 > **Custom coordinated-flow fork:** Install both forks and see the [setup and control logic](https://github.com/Max-van-Dongen/versatile_thermostat/blob/main/documentation/en/coordinated-boiler-flow.md). This adds opt-in boiler water-temperature control with matching SmartPI valve compensation. Existing installations keep their behavior until enabled.
 
+> **Room calibration in 10.6.6.post33** - With SmartPI 0.6.6.post8, the boiler pulse card shows the calibration phase, remaining temperature change and elapsed time. Chauffage can defer automatic calibration before a scheduled setback. See [room calibration](documentation/en/coordinated-boiler-flow.md#room-calibration).
+
 > **Helper temperatures in 10.6.6.post32** - Each helper room can now have a [fixed limit for low setpoints](documentation/en/coordinated-boiler-flow.md#minimum-radiator-capacity-and-helper-rooms). A living room at 19°C with a 17°C target can help the bedroom up to 20°C. Leave the field blank to keep using just the target plus allowance.
 
 > **Shared heating in 10.6.6.post31** - Other rooms calling for heat can join an override even after a failed helper attempt. When the original room switches off, the boiler keeps running if the remaining rooms confirm enough capacity and still need heat.
